@@ -1,7 +1,8 @@
 import { NativeOverlay, anchoredOverlay } from './NativeOverlay.tsx'
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ChevronLeft, ChevronRight, Download, Eye, FolderSearch, MessageSquarePlus, MoreHorizontal, Plus } from 'lucide-react'
-import type { Attachment } from '../../../shared/types.ts'
+import { ChevronLeft, ChevronRight, Copy, Download, Eye, FolderSearch, MessageSquarePlus, MoreHorizontal, Plus, Search } from 'lucide-react'
+import { isFileAttachment, type Attachment, type ImageAttachment } from '../../../shared/types.ts'
+import { copyAttachmentImage, searchAttachmentImageOnGoogle } from '../attachment-image.ts'
 import { call } from '../host.ts'
 import { addExistingAttachment, attachmentProblem, draftOf, updateDraft } from '../drafts.ts'
 import { MAX_PANES, peekState, useApp, type AppState } from '../store.ts'
@@ -161,6 +162,10 @@ function Popover({ anchor, point, label, children, onClose }: { anchor: HTMLElem
  * The ⋯ button an attachment shows on hover or focus, and the menu it opens. `point` opens it at
  * the pointer for a right-click; `openSignal` lets the tile open it from the keyboard.
  */
+function isImageAttachment(attachment: Attachment): attachment is ImageAttachment {
+  return !isFileAttachment(attachment)
+}
+
 export function AttachmentMenu({ attachment, onPreview, className, request }: { attachment: Attachment; onPreview: () => void; className: string; request: { point: { x: number; y: number } | null; at: number } | null }) {
   const pane = usePane()
   const trigger = useRef<HTMLButtonElement>(null)
@@ -170,6 +175,15 @@ export function AttachmentMenu({ attachment, onPreview, className, request }: { 
   useEffect(() => { if (open && !open.picker) first.current?.focus({ preventScroll: true }) }, [open])
   const close = (): void => { setOpen(null); trigger.current?.focus({ preventScroll: true }) }
   const run = (action: () => void): void => { setOpen(null); action() }
+  const runImage = (action: () => Promise<string | void>): void => {
+    run(() => {
+      void action().then(
+        text => { if (text) showNotice(text) },
+        error => showNotice(error instanceof Error ? error.message : 'That image action could not finish.')
+      )
+    })
+  }
+  const image = isImageAttachment(attachment)
   return (
     <>
       <button ref={trigger} type="button" className={`attachment-more ${className}`} aria-label={`More for ${attachment.name}`} aria-haspopup="menu" aria-expanded={open !== null}
@@ -182,6 +196,14 @@ export function AttachmentMenu({ attachment, onPreview, className, request }: { 
             ? <Picker attachment={attachment} pane={pane} onBack={() => setOpen({ ...open, picker: false })} onDone={() => setOpen(null)} />
             : <>
                 <button ref={first} type="button" role="menuitem" data-item className="attachment-menu-item" onClick={() => run(onPreview)}><Eye size={15} />Preview</button>
+                {image && <>
+                  <div className="attachment-menu-sep" />
+                  <button type="button" role="menuitem" data-item className="attachment-menu-item" onClick={() => runImage(async () => { await copyAttachmentImage(attachment); return 'Copied the image to the clipboard.' })}><Copy size={15} />Copy image</button>
+                  <button type="button" role="menuitem" data-item className="attachment-menu-item" onClick={() => runImage(async () => {
+                    await searchAttachmentImageOnGoogle(attachment)
+                    return 'Opened Google image search in the browser.'
+                  })}><Search size={15} />Search image on Google</button>
+                </>}
                 <div className="attachment-menu-sep" />
                 <button type="button" role="menuitem" data-item aria-haspopup="true" className="attachment-menu-item" onClick={() => setOpen({ ...open, picker: true })}>
                   <MessageSquarePlus size={15} />Copy to chat<ChevronRight size={14} className="attachment-menu-chev" />

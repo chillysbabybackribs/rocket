@@ -23,7 +23,9 @@ export function useMenuRequest() {
 }
 
 /** The original image stays in a native modal above the live browser page. */
-export function useImagePreview(image: ImageAttachment) {
+type PreviewImage = ImageAttachment | { name: string; src: string }
+
+export function useImagePreview(image: PreviewImage) {
   const [opened, setOpened] = useState(false)
   return {
     open: async () => { setOpened(true) },
@@ -33,19 +35,19 @@ export function useImagePreview(image: ImageAttachment) {
   }
 }
 
-function ImagePreview({ image, onClose }: { image: ImageAttachment; onClose: () => void }) {
+function ImagePreview({ image, onClose }: { image: PreviewImage; onClose: () => void }) {
   const [full, setFull] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     let active = true
     ref.current?.showModal()
-    void call('attachment.read', { id: image.id }).then(
+    void ('src' in image ? Promise.resolve(image.src) : call('attachment.read', { id: image.id })).then(
       value => { if (active) setFull(value) },
       reason => { if (active) setError(reason instanceof Error ? reason.message : 'This image could not be opened.') }
     )
     return () => { active = false }
-  }, [image.id])
+  }, ['src' in image ? image.src : image.id])
   return (
     <dialog ref={ref} className="image-preview" aria-label={`Image preview: ${image.name}`} onClick={event => { if (event.target === event.currentTarget) onClose() }} onClose={onClose}>
       <div className="image-preview-bar"><span>{image.name}</span><button type="button" aria-label="Close image preview" onClick={onClose}><X size={18} /></button></div>

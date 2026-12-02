@@ -1,0 +1,23 @@
+.image-explore-layout { display: grid; grid-template-columns: minmax(0, 1fr) 220px; align-items: start; gap: 12px; }
+.image-lens { position: relative; overflow: hidden; border-radius: 18px; background: #08090a; min-width: 0; contain: layout paint; }
+/* Paint the source at each displayed size. Transform scaling can stretch a low-resolution
+   compositor texture during motion and visibly sharpen only after the transition ends.
+   The hidden sizing image retains the original aspect ratio without a resize observer. */
+.image-size { display: block; width: 100%; height: auto; visibility: hidden; }
+.image-camera { position: absolute; transition: left 900ms cubic-bezier(.22,1,.36,1), top 900ms cubic-bezier(.22,1,.36,1), width 900ms cubic-bezier(.22,1,.36,1), height 900ms cubic-bezier(.22,1,.36,1); }
+.image-camera img { display: block; width: 100%; height: 100%; }
+.image-spot { position: absolute; box-sizing: border-box; pointer-events: none; border: 2px solid var(--l2, var(--accent)); box-shadow: 0 0 0 3000px rgba(4,5,6,.62); opacity: 0; transition: opacity 500ms, left 900ms cubic-bezier(.22,1,.36,1), top 900ms cubic-bezier(.22,1,.36,1), width 900ms cubic-bezier(.22,1,.36,1), height 900ms cubic-bezier(.22,1,.36,1); }
+.is-zoomed .image-spot { opacity: 1; }
+.image-hotspot { position: absolute; width: 24px; height: 24px; transform: translate(-50%,-50%); border-radius: 50%; background: var(--l2, var(--accent)); color: var(--canvas); box-shadow: 0 0 0 4px color-mix(in srgb, var(--l1, var(--accent)) 30%, transparent); font-size: 11px; font-weight: 650; }
+.is-zoomed .image-hotspot { opacity: 0; pointer-events: none; }
+.image-zoom-tag { position: absolute; bottom: 12px; left: 12px; max-width: calc(100% - 24px); box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 6px 11px; border: 1px solid var(--line-strong); border-radius: 16px; background: rgba(12,13,14,.85); color: #c9ccd2; font-size: 11px; pointer-events: none; }
+.image-layer-options { display: flex; flex-direction: column; gap: 6px; }
+.image-layer-options button { text-align: left; padding: 10px 12px; border: 1px solid var(--line); border-radius: 14px; min-width: 0; overflow-wrap: anywhere; }
+.image-layer-options button[aria-pressed=true] { border-color: color-mix(in srgb, var(--l2, var(--accent)) 50%, transparent); background: color-mix(in srgb, var(--l1, var(--accent)) 9%, transparent); }
+.image-layer-options strong { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; }
+.image-layer-options strong > span { display: grid; place-items: center; flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--raised); color: var(--text-3); font-size: 10px; }
+.image-layer-options [aria-pressed=true] strong > span { background: var(--l2, var(--accent)); color: var(--canvas); }
+.image-layer-options small { display: block; margin-top: 3px; color: var(--text-3); font-size: 12px; line-height: 1.4; }
+.image-load-state { padding: 24px; min-height: 120px; color: var(--text-3); overflow-wrap: anywhere; }
+@container (max-width: 560px) { .image-explore-layout { grid-template-columns: minmax(0, 1fr); } .image-layer-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (prefers-reduced-motion: reduce) { .image-camera, .image-spot { transition: none; } }

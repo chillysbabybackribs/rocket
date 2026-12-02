@@ -10,7 +10,7 @@ import { decodeText, type AttachmentStore } from './attachments.ts'
 import { repoRoot } from './git.ts'
 import type { LibraryFileRow, Store } from './store.ts'
 
-// The library's index and previews (docs/library-plan.md, slice 1). Entries come from five
+// The library's index and previews (see the Library section in README.md). Entries come from five
 // places: attachments a chat sent and pictures a model made (both stored as attachments and read
 // live from the store, so nothing is copied twice), and files on disk the store records by path:
 // a model's downloads, Markdown files a turn wrote, and files opened from a chat. Nothing else on
@@ -52,14 +52,15 @@ export class Library {
 
   /** Every entry, newest first. */
   list(): LibraryEntry[] {
+    const hidden = this.store.libraryHidden()
     const entries: LibraryEntry[] = []
     for (const { attachment, chatId, addedAt } of this.store.sentAttachments()) {
-      if (this.options.hidden(chatId)) continue
+      if (this.options.hidden(chatId) || hidden.has(attachment.id)) continue
       const entry = this.attachmentEntry(attachment, chatId, addedAt)
       if (entry) entries.push(entry)
     }
     for (const { attachment, chatId, provider, addedAt } of this.store.generatedImages()) {
-      if (this.options.hidden(chatId)) continue
+      if (this.options.hidden(chatId) || hidden.has(attachment.id)) continue
       const entry = this.attachmentEntry(attachment, chatId, addedAt, provider)
       if (entry) entries.push(entry)
     }
@@ -81,6 +82,7 @@ export class Library {
   }
 
   private lookup(id: string): LibraryEntry | null {
+    if (this.store.libraryHidden().has(id)) return null
     // Library files have ids `f<seq>`; attachments have UUIDs, so the two cannot collide.
     if (/^f\d+$/.test(id)) {
       const file = this.store.libraryFileBySeq(Number(id.slice(1)))
@@ -91,6 +93,13 @@ export class Library {
     const made = this.store.generatedImage(id)
     if (!made || this.options.hidden(made.chatId)) return null
     return this.attachmentEntry(made.attachment, made.chatId, made.addedAt, made.provider)
+  }
+
+  /** Remove a file from the shelf. The file on disk and chat attachments stay; only the library index changes. */
+  remove(id: string): void {
+    if (!this.lookup(id)) throw new Error(`There is no library file "${id}". List the library again for current ids.`)
+    this.store.removeLibraryEntry(id)
+    this.options.changed()
   }
 
   private fileEntry(file: LibraryFileRow & { seq: number }): LibraryEntry {

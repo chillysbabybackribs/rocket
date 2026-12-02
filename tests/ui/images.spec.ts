@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { overlay, test, expect, chatHistory, section } from './app'
+import { overlay, test, expect, section, openHistory, addPaneBeside, openAddMenu } from './app'
 import { jpegBase64 } from '../fixtures/image'
 import { pdfBytes } from '../fixtures/pdf'
 
@@ -10,7 +10,7 @@ test('image uploads, queue editing, Stop and restart preserve the whole message'
   let page = rocket.page
   await page.locator('.composer-folder').click()
   const choice = page.waitForEvent('filechooser')
-  await page.getByRole('button', { name: 'Attach files', exact: true }).click()
+  await (await openAddMenu(page)).getByRole('menuitem', { name: /Attach files/ }).click()
   await (await choice).setFiles(resolve('docs/mockups/image-attachments-assets/rocket.png'))
   await expect(page.locator('.is-draft .image-thumbnail img')).toHaveCount(1)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Compare this screen')
@@ -36,12 +36,12 @@ test('image uploads, queue editing, Stop and restart preserve the whole message'
   await page.locator('.image-file-input').setInputFiles(small)
   await expect(page.locator('.is-draft .image-thumbnail')).toHaveCount(1)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Keep this reference too')
-  await page.getByRole('button', { name: 'Send when the turn ends', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).press('Enter')
   await expect(page.locator('.steer.is-waiting .image-thumbnail')).toHaveCount(1)
   await page.locator('.steer.is-waiting').getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Keep this reference too')
   await expect(page.locator('.is-draft .image-thumbnail')).toHaveCount(1)
-  await page.getByRole('button', { name: 'Send when the turn ends', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).press('Enter')
   await expect(page.locator('.steer.is-waiting .image-thumbnail')).toHaveCount(1)
   await page.getByRole('button', { name: 'Stop', exact: true }).click()
   await expect(page.locator('.steer.is-waiting')).toHaveCount(0)
@@ -67,7 +67,7 @@ test('image uploads, queue editing, Stop and restart preserve the whole message'
 test('paste and drop target the right pane, reject invalid files and retain unsupported drafts', async ({ rocket }) => {
   const { page } = rocket
   await page.locator('.composer-folder').click()
-  await page.getByRole('button', { name: 'Add a chat beside this one', exact: true }).click()
+  await addPaneBeside(page)
   const first = page.locator('.pane').nth(0)
   const second = page.locator('.pane').nth(1)
   const data = await page.evaluateHandle(base64 => {
@@ -91,13 +91,15 @@ test('paste and drop target the right pane, reject invalid files and retain unsu
   await first.locator('.image-file-input').setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('not an image') })
   await expect(first.getByRole('alert')).toContainText('Choose a PNG')
   await first.getByRole('textbox', { name: 'Message', exact: true }).press('Control+4')
-  // Clear the import error, leaving the provider limitation visible.
   await first.getByRole('button', { name: 'Remove pasted.jpg' }).click()
   await first.locator('.image-file-input').setInputFiles(small)
-  await expect(first.getByRole('alert')).toContainText('Antigravity cannot receive images')
-  await expect(first.getByRole('button', { name: 'Send', exact: true })).toBeDisabled()
-  await first.getByRole('textbox', { name: 'Message', exact: true }).press('Control+2')
   await expect(first.getByRole('button', { name: 'Send', exact: true })).toBeEnabled()
+  await first.getByRole('textbox', { name: 'Message', exact: true }).fill('UI check: image on antigravity')
+  await first.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(first.locator('.prose').last()).toContainText('Received 1 image(s).')
+  const antigravity = JSON.parse(await readFile(join(rocket.profile, 'ui-request.json'), 'utf8'))
+  expect(antigravity.input).toContain('<attached-images>')
+  expect(antigravity.input).toContain('view_file')
   await rocket.capture('images-split-drafts')
 })
 
@@ -109,7 +111,7 @@ test('queued images survive shutdown and can be sent after reopening', async ({ 
   await expect(page.locator('.prose')).toContainText('Streaming from claude.')
   await page.locator('.image-file-input').setInputFiles(small)
   await expect(page.locator('.is-draft .image-thumbnail')).toHaveCount(1)
-  await page.getByRole('button', { name: 'Send when the turn ends', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).press('Enter')
   await expect(page.locator('.steer.is-waiting .image-thumbnail')).toHaveCount(1)
   await rocket.restart()
   page = rocket.page
@@ -167,7 +169,7 @@ test('an attachment is copied to another chat by menu or drag, saved, revealed, 
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Here is the brief')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.locator('.prose').last()).toHaveText('Received 1 file(s).')
-  await page.getByRole('button', { name: 'Add a chat beside this one', exact: true }).click()
+  await addPaneBeside(page)
   const source = page.locator('.pane').nth(0)
   const target = page.locator('.pane').nth(1)
   const sent = source.locator('.user-message .file-attachment')
@@ -218,10 +220,12 @@ test('an attachment is copied to another chat by menu or drag, saved, revealed, 
   expect(revealed).toMatch(/[/\\]attachments[/\\][0-9a-f-]+\.pdf$/)
 
   // Deleting the chat the file came from leaves the copy usable, across a restart.
-  page.once('dialog', dialog => void dialog.accept())
-  await chatHistory(page).first().click()
-  await (await overlay(page, 'menu')).locator('.chat-row').filter({ hasText: 'Here is the brief' }).hover()
-  await (await overlay(page, 'menu')).getByRole('button', { name: 'Delete chat: Here is the brief' }).click()
+  // Deleted from the history, it can be undone for a few seconds; quitting deletes it for good.
+  const history = await openHistory(page)
+  await history.getByRole('textbox', { name: 'Search chats' }).fill('Here is the brief')
+  await history.getByRole('button', { name: 'Delete chat: Here is the brief' }).click()
+  await expect(history.getByRole('button', { name: 'Undo' })).toBeVisible()
+  await expect(history.getByRole('option').filter({ hasText: 'Here is the brief' })).toHaveCount(0)
   await rocket.restart()
   page = rocket.page
   const kept = page.locator('.is-draft .file-attachment')
@@ -229,4 +233,24 @@ test('an attachment is copied to another chat by menu or drag, saved, revealed, 
   await kept.locator('.file-open').click()
   await expect(page.locator('.attachment-page')).toHaveCount(1)
   await rocket.capture('reuse-after-source-deleted')
+})
+
+test('long file names in a narrow pane stay inside the window and the card', async ({ rocket }) => {
+  const page = rocket.page
+  await page.setViewportSize({ width: 480, height: 860 })
+  await page.locator('.composer-folder').click()
+  const longPdf = 'quarterly-onboarding-invitation-brief-for-the-enterprise-accounts-team-final-v7-reviewed.pdf'
+  const longCode = 'a-very-long-file-name-for-a-typescript-helper-module-used-by-the-invite-flow.ts'
+  await page.locator('.image-file-input').setInputFiles([
+    { name: longPdf, mimeType: 'application/pdf', buffer: pdfBytes('Long names') },
+    { name: longCode, mimeType: 'text/plain', buffer: Buffer.from('export const invite = 1\n') }
+  ])
+  await expect(page.locator('.is-draft .file-attachment')).toHaveCount(2)
+  const width = page.viewportSize()!.width
+  for (const card of await page.locator('.is-draft .file-attachment').all()) {
+    const box = await card.boundingBox()
+    expect(box!.x + box!.width).toBeLessThanOrEqual(width + 1)
+    expect(await card.locator('.file-copy').evaluate(el => el.scrollWidth > el.clientWidth + 1 ? getComputedStyle(el).textOverflow : 'fits')).not.toBe('visible')
+  }
+  await rocket.capture('files-long-names-narrow')
 })

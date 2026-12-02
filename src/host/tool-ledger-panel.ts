@@ -1,4 +1,4 @@
-import type { Tool } from './tools/registry.ts'
+import type { ToolListing } from './tools/registry.ts'
 import type { ReviewLifecycle, ReviewRecord, ToolLedger } from './tool-ledger.ts'
 import { REVIEW_LIFECYCLES } from './tool-ledger.ts'
 
@@ -40,7 +40,7 @@ export type ToolLedgerPanelData = {
   scopes?: ToolLedgerPanelScope[]
   groups?: ToolLedgerPanelGroup[]
   queue?: ToolLedgerPanelQueueRow[]
-  registeredTools?: Array<{ name: string; descriptionBytes: number; version: number }>
+  registeredTools?: Array<{ name: string; descriptionBytes: number; definitionBytes: number; version: number }>
   retryCandidates?: Array<{ callId: string; tool: string; at: number }>
 }
 
@@ -52,8 +52,8 @@ export type ToolLedgerCallDetailData = {
   message?: string
 }
 
-/** Bounded payload for the eval Tools view — same evidence as rocket_tool_history, not prompt memory. */
-export function loadToolLedgerPanel(ledger: ToolLedger | undefined, registered: Tool[]): ToolLedgerPanelData {
+/** Bounded payload for the eval Tools view — same evidence as the tool-call ledger, not prompt memory. */
+export function loadToolLedgerPanel(ledger: ToolLedger | undefined, registered: ToolListing[]): ToolLedgerPanelData {
   if (!ledger) {
     return { available: false, message: 'Tool-call ledger is unavailable for this profile.' }
   }
@@ -79,6 +79,8 @@ export function loadToolLedgerPanel(ledger: ToolLedger | undefined, registered: 
     registeredTools: registered.map(tool => ({
       name: tool.name,
       descriptionBytes: Buffer.byteLength(tool.description),
+      // What a provider is sent for the tool: its name, description and argument schema.
+      definitionBytes: Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       version: tool.version ?? 1
     })).sort((a, b) => a.name.localeCompare(b.name)),
     retryCandidates: listToolLedgerRetryCandidates(ledger, 10)
@@ -100,7 +102,7 @@ export type SetReviewParams = {
   proposedFix?: string | null
 }
 
-/** Shared by MCP rocket_tool_review and renderer toolLedger.setReview. */
+/** Shared by the renderer toolLedger.setReview API and the host ledger store. */
 export function setToolLedgerReview(ledger: ToolLedger, params: SetReviewParams): ReviewRecord {
   if (params.linkRetry) {
     if (!params.retryCallId) throw new Error('retryCallId is required for link_retry.')

@@ -1,10 +1,11 @@
-// Side panel labels in the title strip (Library and Browser beside the usage notch). Names can be
+// Side panel labels, on the window bar's places and the panel's tab (Tools, Files and Browser). Names can be
 // renamed in prefs; defaults come from SECTIONS.
 
-export type SectionId = 'library' | 'browser'
+export type SectionId = 'tools' | 'library' | 'browser'
 
 export const SECTIONS: Record<SectionId, { name: string }> = {
-  library: { name: 'Library' },
+  tools: { name: 'Tools' },
+  library: { name: 'Files' },
   browser: { name: 'Browser' }
 }
 

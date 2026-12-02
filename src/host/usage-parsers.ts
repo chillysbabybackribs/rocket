@@ -52,13 +52,23 @@ function windowOrder(label: string): number {
   return label === 'Weekly' ? 2 : /day/i.test(label) ? 1 : 0
 }
 
-/** Claude's named buckets, in the order the flyout should read them. */
-const CLAUDE_WINDOWS: ReadonlyArray<[key: string, label: string]> = [
-  ['five_hour', '5-hour'],
-  ['seven_day', 'Weekly'],
-  ['seven_day_opus', 'Weekly (Opus)'],
-  ['seven_day_sonnet', 'Weekly (Sonnet)']
-]
+/**
+ * What one of Claude's limit keys is called and which model group it covers. Weekly buckets per
+ * model are keyed `seven_day_<family>` (opus and sonnet so far), so a family added later is read
+ * the same way instead of being dropped. `oauth_apps` is not a model group and is not shown;
+ * `overage_included` only comes in mid-turn events, where it is the weekly limit.
+ */
+function claudeLimit(key: string): { label: string; scope?: string } | null {
+  if (key === 'five_hour') return { label: '5-hour' }
+  if (key === 'seven_day' || key === 'seven_day_overage_included') return { label: 'Weekly' }
+  const family = /^seven_day_([a-z0-9]+)$/.exec(key)?.[1]
+  if (!family) return null
+  const scope = `${family[0]!.toUpperCase()}${family.slice(1)}`
+  return { label: `Weekly (${scope})`, scope }
+}
+
+/** Claude's account-wide windows first, the way the flyout reads them, then each model group. */
+const claudeKeyOrder = (key: string): number => (key === 'five_hour' ? 0 : key === 'seven_day' ? 1 : 2)
 
 /** The Agent SDK's experimental `usage` control response. */
 export function claudeUsage(value: unknown): (ParsedUsage & { unavailable: string | null }) | null {
@@ -73,15 +83,19 @@ export function claudeUsage(value: unknown): (ParsedUsage & { unavailable: strin
   }
   const limits = recordOf(response.rate_limits)
   if (Object.keys(limits).length === 0) return null
-  const windows: UsageWindow[] = []
-  for (const [key, label] of CLAUDE_WINDOWS) {
-    const window = claudeWindow(limits[key], label)
+  let windows: UsageWindow[] = []
+  const keys = Object.keys(limits).filter((key) => key !== 'seven_day_overage_included').sort((a, b) => claudeKeyOrder(a) - claudeKeyOrder(b))
+  for (const key of keys) {
+    const limit = claudeLimit(key)
+    const window = limit && claudeWindow(limits[key], limit.label, limit.scope)
     if (window) windows.push(window)
   }
+  // The server's per-model list, labelled by the server; it wins over a keyed bucket of the same name.
   if (Array.isArray(limits.model_scoped)) {
     for (const entry of limits.model_scoped) {
-      const window = claudeWindow(entry, `Weekly (${String(recordOf(entry).display_name ?? 'model')})`)
-      if (window) windows.push(window)
+      const model = String(recordOf(entry).display_name ?? 'model')
+      const window = claudeWindow(entry, `Weekly (${model})`, model)
+      if (window) windows = mergeWindow(windows, window)
     }
   }
   const extra = recordOf(limits.extra_usage)
@@ -91,27 +105,19 @@ export function claudeUsage(value: unknown): (ParsedUsage & { unavailable: strin
   return { plan: planName(response.subscription_type), windows, note, unavailable: null }
 }
 
-function claudeWindow(value: unknown, label: string): UsageWindow | null {
+function claudeWindow(value: unknown, label: string, scope?: string): UsageWindow | null {
   const window = recordOf(value)
   if (typeof window.utilization !== 'number') return null
   const resets = typeof window.resets_at === 'string' ? Date.parse(window.resets_at) : NaN
-  return { label, percent: clampPercent(window.utilization), resetsAt: Number.isFinite(resets) ? resets : null }
-}
-
-const CLAUDE_EVENT_LABELS: Record<string, string> = {
-  five_hour: '5-hour',
-  seven_day: 'Weekly',
-  seven_day_opus: 'Weekly (Opus)',
-  seven_day_sonnet: 'Weekly (Sonnet)',
-  seven_day_overage_included: 'Weekly'
+  return { label, percent: clampPercent(window.utilization), resetsAt: Number.isFinite(resets) ? resets : null, ...(scope ? { scope } : {}) }
 }
 
 /** The one window a mid-turn `rate_limit_event` reports; its `resetsAt` is epoch seconds. */
 export function claudeRateLimitWindow(info: Record<string, unknown>): UsageWindow | null {
-  const label = CLAUDE_EVENT_LABELS[String(info.rateLimitType ?? '')]
-  if (!label || typeof info.utilization !== 'number') return null
+  const limit = claudeLimit(String(info.rateLimitType ?? ''))
+  if (!limit || typeof info.utilization !== 'number') return null
   const resetsAt = typeof info.resetsAt === 'number' && info.resetsAt > 0 ? info.resetsAt * 1_000 : null
-  return { label, percent: clampPercent(info.utilization), resetsAt }
+  return { label: limit.label, percent: clampPercent(info.utilization), resetsAt, ...(limit.scope ? { scope: limit.scope } : {}) }
 }
 
 /** Replace the window with the same label, or add it. */
@@ -129,15 +135,16 @@ export function cursorUsage(current: unknown, planResponse: unknown): ParsedUsag
   const plan = typeof info.planName === 'string' && info.planName.trim() ? info.planName : null
   const resetsAt = epochMs(root.billingCycleEnd) ?? epochMs(info.billingCycleEnd)
   const windows: UsageWindow[] = []
-  const add = (label: string, percent: number | null): void => {
-    if (percent !== null) windows.push({ label, percent: clampPercent(percent), resetsAt })
+  const add = (label: string, percent: number | null, scope?: string): void => {
+    if (percent !== null) windows.push({ label, percent: clampPercent(percent), resetsAt, ...(scope ? { scope } : {}) })
   }
   const limit = positive(included.limit)
   const spent = positive(included.includedSpend)
   add('Monthly included', positive(included.totalPercentUsed) ?? (limit && spent !== null ? spent / limit * 100 : null))
   // Missing scoped fields mean unknown, not zero usage.
-  add('Monthly Auto', positive(included.autoPercentUsed))
-  add('Monthly API', positive(included.apiPercentUsed))
+  // Auto and API are separate pools: a full API pool still leaves Auto models.
+  add('Monthly Auto', positive(included.autoPercentUsed), 'Auto')
+  add('Monthly API', positive(included.apiPercentUsed), 'API')
   const spend = recordOf(root.spendLimitUsage)
   const used = positive(spend.individualUsed)
   const note = used ? `On-demand: $${(used / 100).toFixed(2)} spent` : null
@@ -161,7 +168,7 @@ export function antigravityUsage(value: unknown): ParsedUsage | null {
   const windows: UsageWindow[] = []
   for (const group of groups) {
     const name = stringOrEmpty(group.name)
-    const groupLabel = /gemini/i.test(name)
+    const groupLabel = /^gemini(?:\s+models)?$/i.test(name)
       ? 'Gemini'
       : /claude|gpt|3p/i.test(name) ? 'Claude & GPT' : name.replace(/\s*models\s*/i, '').trim() || name
     const buckets = (Array.isArray(group.buckets) ? group.buckets.map(recordOf) : [])
@@ -174,7 +181,8 @@ export function antigravityUsage(value: unknown): ParsedUsage | null {
       windows.push({
         label: groups.length > 1 ? `${base} (${groupLabel})` : base,
         percent: clampPercent((1 - bucket.remaining_fraction) * 100),
-        resetsAt: Number.isFinite(reset) ? reset : null
+        resetsAt: Number.isFinite(reset) ? reset : null,
+        ...(groups.length > 1 ? { scope: groupLabel } : {})
       })
     }
   }

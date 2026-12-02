@@ -154,3 +154,19 @@ test('a chat opens with its newest page of turns, and earlier pages come on requ
   assert.deepEqual(store.olderTurns('c1', 'not-a-turn'), { turns: [], items: [], hasOlder: false })
   assert.equal(store.snapshot('c1', 100)!.hasOlder, false)
 })
+
+test('readChatTurns resolves UUID prefixes and open-ended ranges', () => {
+  const store = new Store(':memory:')
+  store.createChat(chat)
+  store.createTurn(turn('t1', 'claude'))
+  store.createTurn(turn('t2', 'claude'))
+  const uuid = '410af4e5-e243-45b1-a6ac-f6563fb77edd'
+  store.createTurn({ ...turn(uuid, 'claude'), startedAt: 3, endedAt: 4 })
+
+  const byPrefix = store.readChatTurns('c1', '410af4e5')
+  assert.equal(byPrefix?.length, 1)
+  assert.equal(byPrefix?.[0]?.turn.id, uuid)
+
+  const throughLatest = store.readChatTurns('c1', 't2..')
+  assert.deepEqual(throughLatest?.map((entry) => entry.turn.id), ['t2', uuid])
+})

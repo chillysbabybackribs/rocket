@@ -7,7 +7,7 @@ test('the middle divider resizes the chat and browser panes with click to drag',
   await (await section(page, 'Browser')).click()
   const browser = page.locator('.browser')
   const chat = page.locator('.chat')
-  const divider = page.getByRole('separator', { name: 'Resize chat and browser panes' })
+  const divider = page.getByRole('separator', { name: 'Resize main and browser panes' })
 
   await expect(browser).toBeVisible()
   await expect(divider).toBeVisible()

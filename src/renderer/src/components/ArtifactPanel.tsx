@@ -6,6 +6,7 @@ import { ChatMarkdown } from './ChatMarkdown.tsx'
 import { parsePatch } from '../../../shared/patch.ts'
 import { ChangesView, Counts } from './ChangesView.tsx'
 import { FileMark, fileMeta } from './Attachments.tsx'
+import { createZoom } from '../transcript-zoom.ts'
 import { PanelReader } from './PanelReader.tsx'
 
 // The panel beside the chat: a file a link opened (Markdown rendered, anything else as source
@@ -42,6 +43,9 @@ function UndoConfirm({ chatId, turnId, paths, onDone }: { chatId: string; turnId
   )
 }
 
+// Its own level, apart from the chat's.
+const attachZoom = createZoom('rocket.documentZoom')
+
 export function ArtifactPanel() {
   const artifact = useApp((state) => state.artifact)
   const fromLibrary = useApp((state) => state.libraryOpen)
@@ -51,6 +55,13 @@ export function ArtifactPanel() {
   const panel = useRef<HTMLElement>(null)
   const [asking, setAsking] = useState(false)
   useEffect(() => { selected.current?.scrollIntoView({ block: 'center' }) }, [artifact])
+  // A library file zooms with Ctrl/Alt + wheel at its own level (transcript-zoom.ts).
+  const isLibrary = artifact?.kind === 'library'
+  useEffect(() => {
+    const scroller = panel.current?.querySelector<HTMLElement>('.artifact-content')
+    const content = scroller?.firstElementChild
+    return scroller && content instanceof HTMLElement && isLibrary ? attachZoom(scroller, content, () => false) : undefined
+  }, [isLibrary, artifact])
   useEffect(() => { setAsking(false) }, [artifact?.kind === 'changes' ? artifact.turnId : null])
   if (!artifact) return null
   if (artifact.kind === 'changes') {
@@ -110,7 +121,7 @@ export function ArtifactPanel() {
       <section ref={panel} className="artifact" aria-label="Library file">
         <header className="artifact-head">
           <span className="attachment-title" title={entry.name}>
-            {fromLibrary && <button type="button" className="text-button library-back" onClick={closeArtifact}><ArrowLeft size={14} />Library</button>}
+            {fromLibrary && <button type="button" className="text-button library-back" onClick={closeArtifact}><ArrowLeft size={14} />Files</button>}
             <span>{entry.name}</span>
           </span>
           <span className="artifact-actions">
@@ -120,6 +131,7 @@ export function ArtifactPanel() {
         </header>
         <div className="artifact-path" title={entry.path}>{formatSize(entry.size)} · {entry.path}</div>
         <div className="artifact-content attachment-preview" tabIndex={-1}>
+          <div>
           {error ? <div className="attachment-error" role="alert">{error}</div>
             : !view ? <p className="attachment-loading">Loading…</p>
             : view.type === 'none' ? <div className="attachment-error" role="status">{view.reason}</div>
@@ -127,6 +139,7 @@ export function ArtifactPanel() {
             : view.type === 'pdf' ? view.pages.map((page, index) => <img key={index} className="attachment-page" src={page} alt={`Page ${index + 1} of ${entry.name}`} />)
             : view.markdown ? <div className="prose"><ChatMarkdown text={view.text} cwd={folder} /></div>
             : <pre className="artifact-source attachment-text">{view.text}</pre>}
+          </div>
         </div>
         {view && view.type !== 'none' && view.type !== 'image' && view.truncated && (
           <div className="attachment-foot">{view.type === 'pdf' ? `Showing the first ${view.pages.length}${entry.pages ? ` of ${entry.pages}` : ''} pages` : 'Showing the start of the file'}</div>

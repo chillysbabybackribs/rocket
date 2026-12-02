@@ -4,16 +4,8 @@
 
 /* Side column width is shared with the browser and artifacts in styles.css. */
 
-.library-panel {
-  margin-left: var(--gap);
-  border: 1px solid var(--line);
-  border-radius: var(--card-radius);
-  background: var(--sheen), var(--panel);
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
+.library-panel { min-width: 0; min-height: 0; overflow: hidden; }
+.lib-body { display: flex; }
 
 /* Filter rail */
 .lib-filters { width: 200px; flex: none; border-right: 1px solid var(--line); padding: 14px 12px 12px; display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
@@ -51,7 +43,7 @@
 
 /* Head */
 .lib-browse { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-.lib-head { height: 52px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); }
+.lib-head { height: 44px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px; }
 .lib-head h2 { font-size: 13.5px; font-weight: 600; margin: 0; white-space: nowrap; }
 .lib-count { color: var(--text-4); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .lib-spacer { flex: 1; }
@@ -81,10 +73,22 @@
 /* Grid */
 .lib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 6px; }
 .lib-card {
-  position: relative; display: flex; flex-direction: column; min-width: 0; padding: 5px 5px 8px; border: 0; border-radius: 10px;
+  position: relative; display: flex; flex-direction: column; min-width: 0; padding: 5px 5px 8px; border-radius: 10px;
+  background: transparent; font: inherit; color: inherit;
+}
+.lib-card-open {
+  display: flex; flex-direction: column; min-width: 0; width: 100%; padding: 0; border: 0; border-radius: 8px;
   background: transparent; font: inherit; color: inherit; text-align: left; cursor: pointer;
 }
 .lib-card:hover { background: rgba(255, 255, 255, 0.035); }
+.lib-card-delete {
+  position: absolute; top: 8px; right: 8px; z-index: 2; display: none; place-items: center;
+  width: 24px; height: 24px; border-radius: 6px; color: var(--text-4); background: rgba(10, 10, 12, 0.72);
+  backdrop-filter: blur(8px); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+.lib-card:hover .lib-card-delete,
+.lib-card-delete:focus-visible { display: grid; }
+.lib-card-delete:hover { color: var(--danger); background: rgba(10, 10, 12, 0.88); }
 .lib-card.is-selected { background: rgba(113, 112, 255, 0.1); box-shadow: inset 0 0 0 1px rgba(113, 112, 255, 0.5); }
 .lib-card.is-missing .lib-frame { opacity: 0.45; }
 .lib-frame { position: relative; display: block; }
@@ -105,8 +109,8 @@
 .lib-text-page.is-markdown { font-family: var(--font); font-size: 4.6px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .lib-text-page .is-heading { font-weight: 700; font-size: 1.5em; margin: 0.4em 0 0.2em; color: #111; }
 .lib-thumb.is-mark { display: grid; place-items: center; color: var(--text-4); }
-.lib-thumb.is-loading { background: linear-gradient(100deg, #141517 30%, #1b1c1f 50%, #141517 70%) 0 0 / 300% 100%; animation: lib-shimmer 1.4s linear infinite; }
-@keyframes lib-shimmer { to { background-position: -150% 0; } }
+.lib-thumb.is-loading { background: #17181b; animation: lib-shimmer 1.4s ease-in-out infinite; }
+@keyframes lib-shimmer { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 .lib-kind, .lib-pages, .lib-missing {
   position: absolute; top: 6px; height: 18px; padding: 0 6px; border-radius: 5px; display: flex; align-items: center;
   font-size: 10px; font-weight: 600; letter-spacing: 0.04em; color: #fff; background: rgba(10, 10, 12, 0.62);
@@ -125,6 +129,14 @@
 .lib-list th:nth-child(2) { width: 52px; }
 .lib-list th:nth-child(5) { width: 64px; }
 .lib-list th:nth-child(6) { width: 72px; }
+.lib-list th.lib-actions-head { width: 36px; padding: 0; }
+.lib-cell-actions { width: 36px; padding: 0 4px !important; text-align: center; }
+.lib-row-delete {
+  display: none; place-items: center; width: 26px; height: 26px; margin: 0 auto; border-radius: 5px; color: var(--text-4);
+}
+.lib-list tr:hover .lib-row-delete,
+.lib-row-delete:focus-visible { display: grid; }
+.lib-row-delete:hover { color: var(--danger); background: var(--hover); }
 .lib-list td { padding: 5px 8px; border-bottom: 1px solid var(--line); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-list tr:hover td { background: rgba(255, 255, 255, 0.03); }
 .lib-list tr.is-selected td { background: rgba(113, 112, 255, 0.08); }

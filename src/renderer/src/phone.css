@@ -1,0 +1,11 @@
+.phone-backdrop { width: 100vw; height: 100vh; display: grid; place-items: center; background: #0008; padding: 24px; box-sizing: border-box; }
+.phone-setup { box-sizing: border-box; width: min(480px, 100%); max-height: calc(100vh - 48px); overflow: auto; background: #1b1c1f; color: #eee; border: 1px solid #444; border-radius: 16px; padding: 28px; box-shadow: 0 20px 80px #0007; }
+.phone-setup h2 { margin: 0 0 16px; font-size: 20px; }
+.phone-setup p { color: #b9b9bc; font-size: 13px; line-height: 1.6; }
+.phone-setup label { display: block; margin-top: 18px; font-size: 13px; }
+.phone-setup input { box-sizing: border-box; display: block; width: 100%; margin-top: 8px; padding: 10px; border: 1px solid #555; border-radius: 6px; background: #111214; color: #eee; font: inherit; }
+.phone-setup [role=alert] { color: #ffb5af; }
+.phone-buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.phone-buttons button { padding: 9px 16px; border-radius: 7px; border: 1px solid #555; background: #292a2e; color: #eee; cursor: pointer; }
+.phone-buttons button:last-child { background: #eee; color: #111; }
+.phone-buttons button:disabled { opacity: .5; cursor: wait; }

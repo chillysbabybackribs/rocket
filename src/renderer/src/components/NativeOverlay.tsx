@@ -42,14 +42,11 @@ function surfaceFor(slot: OverlaySlot): Promise<Surface> {
       body.overlay-modal #overlay-root { width: 100%; height: 100%; }
       body:not(.overlay-modal) #overlay-root > div { padding: 8px; width: max-content; max-width: var(--overlay-window-width); }
       body:not(.overlay-modal) .attachment-menu, body:not(.overlay-modal) .flyout,
-      body:not(.overlay-modal) .picker-menu, body:not(.overlay-modal) .composer-history-pop, body:not(.overlay-modal) .attachment-notice {
+      body:not(.overlay-modal) .attachment-notice {
         position: relative; inset: auto; max-width: calc(var(--overlay-window-width) - 16px);
         max-height: calc(var(--overlay-window-height) - 16px); overflow: auto;
       }
-      body:not(.overlay-modal) .picker-menu { display: flex; }
       body.overlay-notice .attachment-notice { max-width: min(560px, calc(var(--overlay-window-width) - 32px)); }
-      .picker-models { max-height: min(380px, calc(var(--overlay-window-height) - 32px)); }
-      .history-menu { max-height: min(520px, calc(var(--overlay-window-height) - 32px)); }
     `
     doc.head.append(style)
     doc.documentElement.style.setProperty('--overlay-window-width', `${innerWidth}px`)
@@ -93,18 +90,23 @@ export function anchoredOverlay(anchor: HTMLElement | null, size: OverlaySize, a
   return { x, y, width, height }
 }
 
-export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = true, onDismiss }: {
+export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = true, viewport = false, keyboard = 'native', onDismiss, onEscape }: {
   slot?: OverlaySlot
+  /** Stable surface for library-positioned menus, including submenus. */
+  viewport?: boolean
+  keyboard?: 'native' | 'content'
   children: ReactNode
   place?: (size: OverlaySize) => Bounds
   anchor?: HTMLElement | null
   focus?: boolean
   onDismiss: () => void
+  /** Escape goes here first; true means the content used it (left a field, went back) and the overlay stays. */
+  onEscape?: () => boolean
 }) {
   const [surface, setSurface] = useState<Surface | null>(null)
   const [id] = useState(() => ++generation)
-  const props = useRef({ place, onDismiss, focus, anchor })
-  props.current = { place, onDismiss, focus, anchor }
+  const props = useRef({ place, onDismiss, onEscape, focus, anchor })
+  props.current = { place, onDismiss, onEscape, focus, anchor }
   const update = useRef<() => void>(() => {})
 
   useEffect(() => {
@@ -133,14 +135,17 @@ export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = 
     let active = true
     let scheduled = false
     let presented = false
+    let lastViewport: Bounds | null = null
     const send = () => {
       if (!active) return
       doc.documentElement.style.setProperty('--overlay-window-width', `${innerWidth}px`)
       doc.documentElement.style.setProperty('--overlay-window-height', `${innerHeight}px`)
       const rect = surface.root.getBoundingClientRect()
-      const bounds = slot === 'modal' ? { x: 0, y: 0, width: innerWidth, height: innerHeight }
+      const bounds = slot === 'modal' || viewport ? { x: 0, y: 0, width: innerWidth, height: innerHeight }
         : props.current.place?.({ width: rect.width, height: rect.height }) ?? anchoredOverlay(props.current.anchor ?? null, rect)
-      if (!presented && props.current.focus && (!doc.activeElement || doc.activeElement === doc.body)) {
+      if (viewport && lastViewport?.width === bounds.width && lastViewport.height === bounds.height) return
+      if (viewport) lastViewport = bounds
+      if (keyboard === 'native' && !presented && props.current.focus && (!doc.activeElement || doc.activeElement === doc.body)) {
         surface.root.querySelector<HTMLElement>('[autofocus], [role=menuitem], [role=menuitemradio], button, input')?.focus({ preventScroll: true })
       }
       presented = true
@@ -159,7 +164,7 @@ export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = 
       if (slot !== 'modal' && slot !== 'notice' && !props.current.anchor?.contains(event.target as Node)) props.current.onDismiss()
     }
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); props.current.onDismiss() }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!props.current.onEscape?.()) props.current.onDismiss() }
     }
     const navigate = (event: KeyboardEvent) => {
       if (slot !== 'menu' || event.defaultPrevented) return
@@ -178,8 +183,10 @@ export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = 
     const off = window.rocket.overlay.onDismiss(event => {
       if (event.slot === slot && event.generation === id) props.current.onDismiss()
     })
-    doc.addEventListener('keydown', key, true)
-    doc.addEventListener('keydown', navigate)
+    if (keyboard === 'native') {
+      doc.addEventListener('keydown', key, true)
+      doc.addEventListener('keydown', navigate)
+    }
     document.addEventListener('pointerdown', outside, true)
     window.addEventListener('resize', schedule)
     schedule()
@@ -193,7 +200,7 @@ export function NativeOverlay({ slot = 'menu', children, place, anchor, focus = 
       window.removeEventListener('resize', schedule)
       update.current = () => {}
     }
-  }, [surface, slot, id])
+  }, [surface, slot, id, viewport, keyboard])
   useLayoutEffect(() => { update.current() })
 
   return surface ? createPortal(

@@ -1,0 +1,29 @@
+{
+  "concurrency": 1,
+  "networkCapture": { "quietMs": 500, "maxWaitMs": 8000, "includeStatic": false },
+  "steps": [
+    {
+      "id": "landing",
+      "operation": {
+        "kind": "browser",
+        "op": { "op": "goto", "tab": "TAB_ID", "url": "https://example.com/" }
+      }
+    },
+    {
+      "id": "inner",
+      "after": ["landing"],
+      "operation": {
+        "kind": "browser",
+        "op": { "op": "goto", "tab": "TAB_ID", "url": "https://example.com/docs" }
+      }
+    },
+    {
+      "id": "glance",
+      "after": ["inner"],
+      "operation": {
+        "kind": "browser",
+        "op": { "op": "read", "tab": "TAB_ID", "focus": "all", "max": 8000, "url": null, "selector": null, "query": null }
+      }
+    }
+  ]
+}

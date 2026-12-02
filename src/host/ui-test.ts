@@ -1,11 +1,18 @@
+import { runPresentationExample } from './ui-presentation.ts'
 import { readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { jpegBase64 } from '../../tests/fixtures/image.ts'
 import { isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { PROVIDERS, planItemId, type ModelInfo, type PlanStep, type ProviderId, type UsageSnapshot } from '../shared/types.ts'
 import type { ProviderAdapter, RunRequest, RunResult, TurnSink } from './providers/provider.ts'
-import { attachmentInput } from './providers/images.ts'
+import { antigravityMessageText, attachmentInput } from './providers/images.ts'
 import { DEMO_TURNS, runDemoTurn } from './ui-demo.ts'
-import { rocketSourceRoot } from './tools/ui-run.ts'
+
+export function rocketSourceRoot(): string {
+  const candidates = [process.env.ROCKET_UI_SOURCE_ROOT, resolve(import.meta.dirname, '..'), resolve(import.meta.dirname, '../..')]
+  const root = candidates.find(candidate => candidate && existsSync(join(candidate, 'scripts/ui-runner.mjs')))
+  return root ?? resolve(import.meta.dirname, '../..')
+}
 
 // UI tests replace only the provider boundary. The real host, store, ports and renderer still
 // run. A marked, separate profile is required so test responses cannot enter normal chats.
@@ -32,7 +39,7 @@ export class UiTestAdapter implements ProviderAdapter {
   private readonly active = new Map<string, AbortController>()
   private readonly steered = new Map<string, Array<{ text: string; taken: () => void }>>()
 
-  constructor(readonly id: ProviderId, private readonly profile: string) {}
+  constructor(readonly id: ProviderId, private readonly profile: string, private readonly apiMode = () => false) {}
 
   async run(request: RunRequest, sink: TurnSink): Promise<RunResult> {
     const controller = new AbortController()
@@ -42,22 +49,33 @@ export class UiTestAdapter implements ProviderAdapter {
       sink.session(request.sessionId ?? `ui-${this.id}-${request.chatId}`)
       sink.model(request.model ?? 'ui-default')
       writeFileSync(join(this.profile, 'ui-request.json'), JSON.stringify({
-        turnId: request.turnId, provider: this.id, model: request.model,
+        turnId: request.turnId, provider: this.id, model: request.model, effort: request.effort ?? null,
         sessionId: request.sessionId, cwd: request.cwd, handoffTurns: request.handoff?.turns ?? 0,
         attachments: request.attachments?.map(each => ({ id: each.id, kind: each.kind ?? 'image', name: each.name, path: each.path })) ?? [],
         // What a real adapter would put in the message for these attachments.
-        input: attachmentInput(request.text, request.attachments).text
+        input: this.id === 'antigravity'
+          ? antigravityMessageText(request.text, request.attachments)
+          : attachmentInput(request.text, request.attachments).text
       }))
       if (command === 'UI check: fail') return { status: 'failed', error: 'Controlled UI test failure.' }
+      if (command === 'UI check: usage limit') return { status: 'failed', error: 'You\'ve hit your session limit · resets 6am.' }
       if (request.text.includes('<rocket-fill>')) return await this.fill(request, sink, controller.signal)
       const demo = DEMO_TURNS[command ?? '']
       if (demo) return await runDemoTurn(demo, this.id, this.profile, request, sink, controller.signal)
+      if (command === 'UI check: presentation') return await runPresentationExample(request, sink, this.profile, controller.signal)
       if (command === 'UI check: work') return this.work(request.turnId, sink, controller.signal)
       if (command === 'UI check: ask') return this.ask(request.turnId, sink)
       if (command === 'UI check: cite') return this.cite(request.turnId, sink)
       if (command === 'UI check: edit') return this.edit(request.turnId, request.cwd, sink)
       if (command === 'UI check: plan') return this.plan(request.turnId, sink, controller.signal)
       if (command === 'UI check: image') return this.image(request.turnId, sink, controller.signal)
+      if (command === 'UI check: phone image') {
+        // A real one-pixel PNG in the profile, linked the way a model links a screenshot it saved.
+        const picture = join(this.profile, 'phone-shot.png')
+        writeFileSync(picture, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
+        sink.item({ type: 'assistant', id: `${request.turnId}:reply`, turnId: request.turnId, text: `Here is the window.\n\n![Rocket](${picture})`, streaming: false })
+        return { status: 'completed' }
+      }
       if (command === 'UI check: good evening') {
         sink.item({ type: 'assistant', id: `${request.turnId}:reply`, turnId: request.turnId, text: 'Good evening.', streaming: false })
         return { status: 'completed' }
@@ -72,14 +90,23 @@ export class UiTestAdapter implements ProviderAdapter {
       const turnId = request.turnId
       sink.item({ type: 'reasoning', id: `${turnId}:thought`, turnId, text: 'Checking the controlled response.', streaming: false })
       sink.item({ type: 'tool', id: `${turnId}:tool`, turnId, kind: 'read', label: 'UI fixture', output: 'Fixture output is available.', status: 'done' })
+      // Optional real image for the running screenshot persistence check.
+      const previews = ['ui-preview.png', ...[2, 3, 4, 5].map((index) => `ui-preview-${index}.png`)].map((name) => join(request.cwd, name)).filter(existsSync)
+      if (previews.length) sink.item({ type: 'tool', id: `${turnId}:preview`, turnId, kind: 'command', label: 'Capture UI fixture', output: previews.map((path) => `Saved ${path}`).join('\n'), status: 'done' })
       const id = `${turnId}:reply`
       sink.item({ type: 'assistant', id, turnId, text: '', streaming: true })
       sink.delta(id, `Streaming from ${this.id}.`)
       // The test releases this turn only after it has observed the partial response. No sleep
       // duration can accidentally make a streaming assertion inspect an already finished turn.
       const release = join(this.profile, `ui-release-${turnId}`)
+      let advanced = false
       const deadline = Date.now() + 60_000
       while (!existsSync(release)) {
+        if (!advanced && existsSync(join(this.profile, `ui-step-${turnId}`))) {
+          advanced = true
+          sink.item({ type: 'tool', id: `${turnId}:next-tool`, turnId, kind: 'read', label: 'Next controlled step', output: 'Second step output.', status: 'done' })
+          sink.item({ type: 'reasoning', id: `${turnId}:next-thought`, turnId, text: 'Checking the next controlled step.', streaming: false })
+        }
         if (Date.now() > deadline) throw new Error('The UI test did not release the controlled response.')
         await delay(25, undefined, { signal: controller.signal })
       }
@@ -189,8 +216,9 @@ export class UiTestAdapter implements ProviderAdapter {
       if (Date.now() > deadline) throw new Error('The UI test did not release the controlled response.')
       await delay(25, undefined, { signal })
     }
-    const path = join(rocketSourceRoot(), 'docs/mockups/generated-images-assets/neon-horizon.jpg')
-    sink.item({ type: 'image', id: `${turnId}:made`, turnId, status: 'done', caption, source: { path } })
+    const path = join(this.profile, 'ui-neon-horizon.jpg')
+    writeFileSync(path, Buffer.from(jpegBase64, 'base64'))
+    sink.item({ type: 'image', id: `${turnId}:made`, turnId, status: 'done', caption, source: { path, base64: jpegBase64 } })
     sink.item({ type: 'image', id: `${turnId}:refused`, turnId, status: 'failed', caption: 'A second take, square', error: 'Codex has used up its image generation limit for now. Try again after 3:40 PM.' })
     // As live, the final reply comes a moment after the picture and moves it before the reply.
     await delay(400, undefined, { signal })
@@ -213,7 +241,7 @@ export class UiTestAdapter implements ProviderAdapter {
     return { status: 'completed' }
   }
 
-  /** A turn that asks the user something, as the ask_user tool would, and carries on to a reply. */
+  /** A turn that posts a question card and carries on to a reply. */
   private ask(turnId: string, sink: TurnSink): RunResult {
     sink.item({ type: 'tool', id: `${turnId}:tool`, turnId, kind: 'read', label: 'package.json', output: '', status: 'done' })
     sink.item({
@@ -287,8 +315,14 @@ export class UiTestAdapter implements ProviderAdapter {
 
   async models(): Promise<ModelInfo[]> {
     return [
-      { id: 'ui-default', label: 'UI default', description: 'Controlled test response', isDefault: true },
-      { id: 'ui-alternate', label: 'UI alternate', description: 'Controlled alternate model', isDefault: false }
+      // The default reports effort levels with a default, as Codex does; the alternate reports none.
+      {
+        id: 'ui-default', label: 'UI default', description: 'Controlled test response', isDefault: true,
+        efforts: [{ id: 'low', description: 'Fast responses' }, { id: 'high', description: 'Deeper reasoning' }, { id: 'max', description: 'Deepest reasoning' }],
+        defaultEffort: 'low'
+      },
+      { id: 'ui-alternate', label: 'UI alternate', description: 'Controlled alternate model', isDefault: false },
+      ...(this.apiMode() ? [{ id: 'ui-api', label: 'UI API model', description: 'Controlled API model', isDefault: false }] : [])
     ]
   }
 

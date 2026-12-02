@@ -1,5 +1,3 @@
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import { test, expect } from './app'
 import { PLACES } from '../../src/shared/app-map.ts'
 
@@ -42,24 +40,13 @@ test('every place in the app map is reachable by name and reports itself', async
     expect(opened.where.place).toBe('library')
   })
 
-  await test.step('The host’s tools reach the same dispatcher and add the image', async () => {
-    const state = JSON.parse(await readFile(join(rocket.profile, 'tool-channel.json'), 'utf8')) as { port: number; secret: string }
-    const mcp = async (name: string, args: Record<string, unknown>) => {
-      const response = await fetch(`http://127.0.0.1:${state.port}/mcp/${state.secret}/codex/app-map`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
-      })
-      const payload = await response.json() as { result: { isError?: boolean; content: Array<{ type: string; text?: string }> } }
-      return { result: payload.result, data: JSON.parse(payload.result.content[0]!.text!) as { where: { place: string; yourPane: number | null }; summary: string } }
-    }
+  await test.step('Going to the library opens the shelf beside the chat', async () => {
     await go('chat')
-    const seen = await mcp('rocket_ui_where', {})
-    expect(seen.data.where.place).toBe('chat')
-    expect(seen.data.summary).toContain('no side panel')
-    const went = await mcp('rocket_ui_go', { place: 'library' })
-    expect(went.result.isError).toBeFalsy()
-    expect(went.data.where.place).toBe('library')
-    expect(went.result.content.some((part) => part.type === 'image')).toBe(true)
+    const seen = await page.evaluate(() => window.rocketMap.where())
+    expect(seen.place).toBe('chat')
+    const went = await go('library')
+    expect(went.ok).toBe(true)
+    expect(went.where.place).toBe('library')
     await expect(page.locator('.library-panel')).toBeVisible()
   })
 })

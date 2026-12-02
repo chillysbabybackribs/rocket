@@ -1,18 +1,25 @@
 import {
-  app, clipboard, dialog, Menu, session, WebContentsView,
+  app, clipboard, dialog, ipcMain, Menu, net, session, WebContentsView,
   type BrowserWindow, type ContextMenuParams, type Event, type Input, type MenuItemConstructorOptions,
   type Rectangle, type Session, type WebContents
 } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { normalizeAppearance } from '../shared/browser-appearance.ts'
 import type { MainToHostFill } from '../shared/fill.ts'
 import type { AgentTab, Bounds, BrowserCommand, BrowserState, BrowserTab } from '../shared/types.ts'
 import { CHROME_OBJECT_SCRIPT } from './chrome-object.ts'
+import { allowSpeculationRules, PRELOAD_SCRIPT } from './browser-preload.ts'
+import { BROWSER_SCROLLBAR_CSS } from './browser-scrollbars.ts'
 import { detectCookieSources, importCookies, type CookieSource } from './cookie-import.ts'
 import { Suggestions } from './browser-suggest.ts'
 import { raiseLayers } from './native-layers.ts'
 import { PageFill } from './page-fill.ts'
+import { BrowserZoom } from './browser-zoom.ts'
+import { pendingDialogSummary, wireBrowserDialogs } from './browser-dialogs.ts'
+import { editContextMenuItems } from './edit-context-menu.ts'
 import { ReadingScroll } from './reading-scroll.ts'
 import { nudgeSpeed } from '../shared/reading.ts'
 import {
@@ -24,13 +31,30 @@ import {
 // window the UI reserves for the page. Native overlay siblings (overlays.ts, native-layers.ts)
 // cover it without hiding or moving it. Shell CSS alone cannot change this native stacking order.
 //
-// Only the active tab's view is on screen. The others are concealed (see browser-url.ts), and a
-// tab restored from the last session has no view at all until it is first selected, as in
-// Chromium.
+// Only the active tab's view is on screen. The others are concealed (see browser-url.ts), and
+// restored tabs load gradually in the background after the selected page is ready.
 
 const PARTITION = BROWSER_PARTITION
 const REOPEN_LIMIT = 25
 const FAVICON_LIMIT = 64_000
+/** Space between the two pages in split view. */
+const SPLIT_GAP = 3
+
+async function fetchShortcutFavicon(link: string): Promise<string | null> {
+  let host: string
+  try { host = new URL(link).hostname } catch { return null }
+  if (!host.includes('.')) return null
+  try {
+    const response = await net.fetch(`https://icons.duckduckgo.com/ip3/${encodeURIComponent(host)}.ico`)
+    if (!response.ok) return null
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (!bytes.length || bytes.length > FAVICON_LIMIT) return null
+    const type = response.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png'
+    return `data:${type};base64,${bytes.toString('base64')}`
+  } catch {
+    return null
+  }
+}
 
 type Tab = {
   id: string
@@ -45,9 +69,11 @@ type Tab = {
   favicon: string | null
   faviconUrl: string | null
   pinned: boolean
+  /** The other tab in a split pair, by id. */
+  splitWith: string | null
 }
 
-type SavedTab = Pick<Tab, 'url' | 'title' | 'favicon' | 'pinned'>
+type SavedTab = Pick<Tab, 'url' | 'title' | 'favicon' | 'pinned'> & { /** Index of the other tab in the saved list. */ split?: number }
 type ClosedTab = SavedTab & { index: number }
 type NewTab = Partial<SavedTab> & { index?: number; view?: WebContentsView; agent?: boolean }
 
@@ -60,11 +86,19 @@ export class BrowserPane {
   readonly fill: PageFill
   /** Hands-free reading, per tab, at one shared speed (reading-scroll.ts). */
   private readonly reading: ReadingScroll
+  /** Page zoom, shared by every tab (browser-zoom.ts). */
+  private readonly pageZoom: BrowserZoom
   private readonly sessionFile = join(app.getPath('userData'), 'browser-tabs.json')
+  private readonly appearanceFile = join(app.getPath('userData'), 'browser-appearance.json')
+  private appearance = normalizeAppearance(null)
   private tabs: Tab[] = []
   private activeId: string | null = null
   private closed: ClosedTab[] = []
   private restored = false
+  private restoreQueue: Tab[] = []
+  private restoreTimer: NodeJS.Timeout | null = null
+  private warmingTab: Tab | null = null
+  private readonly pendingLoads = new WeakSet<Tab>()
   /** Where the UI wants the page; null while the browser is hidden. */
   private bounds: Rectangle | null = null
   private size = { width: 800, height: 600 }
@@ -79,8 +113,14 @@ export class BrowserPane {
   private saveTimer: NodeJS.Timeout | null = null
   private disposed = false
   private refSeq = 0
+  private userActivity: () => void = () => {}
 
-  constructor(private readonly window: BrowserWindow, toHost: (message: MainToHostFill) => void = () => {}, private readonly watchPage: (contents: WebContents) => void = () => {}) {
+  constructor(
+    private readonly window: BrowserWindow,
+    toHost: (message: MainToHostFill) => void = () => {},
+    private readonly watchPage: (contents: WebContents) => void = () => {},
+    private readonly requestFollow: () => void = () => {}
+  ) {
     // Set before any tab exists: a session's user agent only reaches pages made after it.
     const pages = session.fromPartition(PARTITION)
     pages.setUserAgent(plainUserAgent(pages.getUserAgent(), app.name), ACCEPT_LANGUAGES)
@@ -88,20 +128,43 @@ export class BrowserPane {
     this.suggestions = new Suggestions(window)
     this.fill = new PageFill(window, {
       send: toHost,
-      pageBounds: (contents) => (this.bounds && this.active?.view?.webContents === contents ? this.bounds : null),
+      pageBounds: (contents) => this.viewBounds(contents),
       tabRef: (contents) => this.tabs.find((tab) => tab.view?.webContents === contents)?.ref ?? null,
       openTab: (url) => this.newTab(url, this.tabs.findIndex((tab) => tab.id === this.activeId) + 1),
       changed: () => this.publish(false)
     })
     this.reading = new ReadingScroll(() => this.publish(false), () => (this.bounds ? this.active?.view?.webContents ?? null : null))
-    window.on('resize', () => {
+    this.pageZoom = new BrowserZoom(window, () => this.saveSoon())
+    try { this.appearance = normalizeAppearance(JSON.parse(readFileSync(this.appearanceFile, 'utf8'))) } catch { /* First launch uses defaults. */ }
+    ipcMain.handle('rocket:appearance', async (event, action: unknown, value: unknown) => {
+      const trusted = this.tabs.some(tab => tab.view?.webContents === event.sender)
+        && event.senderFrame === event.sender.mainFrame
+        && event.senderFrame.url.split(/[?#]/)[0] === NEW_TAB_URL
+      if (!trusted) throw new Error('Browser settings are only available from the Rocket new tab page.')
+      if (action === 'get') return this.appearance
+      if (action === 'favicon') return fetchShortcutFavicon(typeof value === 'string' ? value : '')
+      if (action !== 'save') throw new Error('Unknown browser settings action.')
+      const patch = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+      const next = normalizeAppearance({ ...this.appearance, ...patch })
+      writeFileSync(this.appearanceFile + '.tmp', JSON.stringify(next))
+      renameSync(this.appearanceFile + '.tmp', this.appearanceFile)
+      this.appearance = next
       for (const tab of this.tabs) {
-        if (tab.view && !(this.bounds && tab.id === this.activeId)) conceal(window, tab.view)
+        const contents = tab.view?.webContents
+        if (contents && !contents.isDestroyed() && contents.getURL().split(/[?#]/)[0] === NEW_TAB_URL) {
+          contents.send('rocket:appearance-changed', next)
+        }
       }
+      this.publish(false)
+      return next
     })
+    window.on('resize', () => this.place())
     window.on('close', () => {
+      ipcMain.removeHandler('rocket:appearance')
       this.save()
       this.disposed = true
+      if (this.restoreTimer) clearTimeout(this.restoreTimer)
+      this.restoreQueue = []
       this.suggestions.dispose()
       this.fill.dispose()
       this.reading.dispose()
@@ -123,27 +186,58 @@ export class BrowserPane {
       return
     }
     if (sender !== this.window.webContents) return
+    if (command.type === 'userControl') {
+      this.userActivity()
+      return
+    }
+    if (command.type === 'setBounds' && command.bounds === null && this.bounds) this.userActivity()
+    if (!['setBounds', 'sync', 'chromeFocus', 'zoomSettled'].includes(command.type)) this.userActivity()
     switch (command.type) {
       case 'setBounds': this.setBounds(command.bounds); break
       case 'sync': this.restore(); this.publish(); break
       case 'chromeFocus': this.chromeFocused = command.focused === true; break
+      case 'home': this.restore(); if (!this.active || !isNewTabUrl(this.active.url)) this.navigate(NEW_TAB_URL); break
+      case 'customize': this.restore(); this.newTab(NEW_TAB_URL + '#customize'); break
       case 'newTab': this.restore(); this.newTab(command.url); break
       case 'closeTab': this.closeTab(this.find(command.id)); break
       case 'activateTab': this.activate(this.find(command.id), true); break
       case 'moveTab': this.moveTab(this.find(command.id), Number(command.index)); break
-      case 'muteTab': this.mute(this.find(command.id), command.muted === true); break
       case 'tabMenu': this.tabMenu(this.find(command.id)); break
       case 'navigate': this.navigate(String(command.input ?? '')); break
       case 'back': this.active?.view?.webContents.navigationHistory.goBack(); this.active?.view?.webContents.focus(); break
       case 'forward': this.active?.view?.webContents.navigationHistory.goForward(); this.active?.view?.webContents.focus(); break
-      case 'reload': this.active?.view?.webContents.reload(); this.active?.view?.webContents.focus(); break
+      case 'reload': this.reloadTab(this.active); this.active?.view?.webContents.focus(); break
       case 'stop': this.active?.view?.webContents.stop(); break
       case 'suggest': this.suggestions.query(String(command.text ?? ''), command.anchor); break
       case 'suggestSelect': this.suggestions.select(Number(command.index)); break
       case 'suggestHide': this.suggestions.hide(); break
       case 'reading': void this.readingAction(command.action); break
       case 'readingSpeed': this.reading.setSpeed(Number(command.speed)); this.saveSoon(); break
+      case 'zoomWheel':
+        this.pageZoom.wheelStage(
+          this.active?.view?.webContents ?? null,
+          Number(command.deltaY),
+          Number(command.deltaMode),
+          { x: Number(command.x), y: Number(command.y) }
+        )
+        break
+      case 'zoomFrame':
+        this.pageZoom.frame(
+          this.active?.view?.webContents ?? null,
+          Number(command.factor),
+          Number(command.from),
+          { x: Number(command.x), y: Number(command.y) }
+        )
+        break
+      case 'zoomSettled':
+        this.pageZoom.settled()
+        break
     }
+  }
+
+  /** BrowserAgent uses this to stop following when the user takes over mid-turn. */
+  setUserActivityListener(listener: () => void): void {
+    this.userActivity = listener
   }
 
   // ── For the browser tools (browser-agent.ts) ─────────────────────────
@@ -151,14 +245,18 @@ export class BrowserPane {
   agentTabs(): AgentTab[] {
     // A model may ask before the user has ever opened the browser panel.
     this.restore()
-    return this.tabs.map((tab) => ({
-      id: tab.ref,
-      url: isBlankTabUrl(tab.url) ? '' : tab.url,
-      title: isBlankTabUrl(tab.url) ? 'New Tab' : tab.title,
-      active: tab.id === this.activeId,
-      loading: tab.view?.webContents.isLoading() ?? false,
-      agent: tab.agent
-    }))
+    return this.tabs.map((tab) => {
+      const contents = tab.view?.webContents
+      return {
+        id: tab.ref,
+        url: isBlankTabUrl(tab.url) ? '' : tab.url,
+        title: isBlankTabUrl(tab.url) ? 'New Tab' : tab.title,
+        active: tab.id === this.activeId,
+        loading: contents?.isLoading() ?? false,
+        agent: tab.agent,
+        dialog: contents && !contents.isDestroyed() ? pendingDialogSummary(contents) : null
+      }
+    })
   }
 
   /** A tab by the name models know it by, with its page loaded. */
@@ -184,17 +282,21 @@ export class BrowserPane {
   agentOpen(show = true): TabHandle {
     this.restore()
     const tab = this.createTab({ url: 'about:blank', agent: true })
-    if (show) this.activate(tab, false)
+    if (show) {
+      this.activate(tab, false)
+      this.requestFollow()
+    }
     const view = tab.view ?? this.load(tab)
     return { id: tab.ref, contents: view.webContents }
   }
 
-  /** Show an agent tab the model is using without moving keyboard focus into the page. */
+  /** Show the page the model is using without moving keyboard focus into it. */
   agentShow(ref: string): void {
     this.restore()
     const tab = this.tabs.find((entry) => entry.ref === ref)
-    if (!tab?.agent || tab.id === this.activeId) return
-    this.activate(tab, false)
+    if (!tab) return
+    if (tab.id !== this.activeId) this.activate(tab, false)
+    this.requestFollow()
   }
 
   async agentClose(ref: string): Promise<void> {
@@ -228,16 +330,49 @@ export class BrowserPane {
   private restore(): void {
     if (this.restored) return
     this.restored = true
-    let saved: { active?: number; tabs?: SavedTab[]; readingSpeed?: unknown } = {}
+    let saved: { active?: number; tabs?: SavedTab[]; readingSpeed?: unknown; browserZoom?: unknown } = {}
     try {
       saved = JSON.parse(readFileSync(this.sessionFile, 'utf8')) as typeof saved
     } catch {
       // No session yet.
     }
     this.reading.restoreSpeed(saved.readingSpeed)
-    const tabs = (Array.isArray(saved.tabs) ? saved.tabs : []).filter((tab) => typeof tab?.url === 'string')
-    for (const tab of tabs) this.createTab(tab)
+    this.pageZoom.restore(saved.browserZoom)
+    const savedTabs = (Array.isArray(saved.tabs) ? saved.tabs : []).filter((tab) => typeof tab?.url === 'string')
+    for (const tab of savedTabs) this.createTab(tab)
+    for (let index = 0; index < savedTabs.length; index++) {
+      const partnerIndex = savedTabs[index]?.split
+      if (typeof partnerIndex !== 'number' || partnerIndex <= index || partnerIndex >= this.tabs.length) continue
+      const left = this.tabs[index]!
+      const right = this.tabs[partnerIndex]!
+      left.splitWith = right.id
+      right.splitWith = left.id
+    }
     this.activate(this.tabs[saved.active ?? 0] ?? this.tabs[0] ?? this.createTab({}), false)
+    this.restoreQueue = this.tabs.filter(tab => !tab.view)
+    this.warmRestoredTabs()
+  }
+
+  /** Space startup work out, with only one restored background navigation at a time. */
+  private warmRestoredTabs(): void {
+    if (this.disposed || this.restoreTimer || !this.bounds || !this.restoreQueue.length) return
+    this.restoreTimer = setTimeout(() => {
+      this.restoreTimer = null
+      if (this.disposed || !this.bounds) return
+      this.restoreQueue = this.restoreQueue.filter(tab => this.tabs.includes(tab) && !tab.view)
+      const active = this.active
+      if ((active && (this.pendingLoads.has(active) || active.view?.webContents.isLoading())) ||
+          (this.warmingTab && this.pendingLoads.has(this.warmingTab))) {
+        this.warmRestoredTabs()
+        return
+      }
+      const tab = this.restoreQueue.shift()
+      if (tab) {
+        this.warmingTab = tab
+        this.load(tab)
+      }
+      this.warmRestoredTabs()
+    }, 1_000)
   }
 
   private createTab(from: NewTab): Tab {
@@ -250,7 +385,8 @@ export class BrowserPane {
       title: from.title ?? '',
       favicon: from.favicon ?? null,
       faviconUrl: null,
-      pinned: from.pinned === true
+      pinned: from.pinned === true,
+      splitWith: null
     }
     const pinned = this.pinnedCount
     const index = Math.min(Math.max(from.index ?? this.tabs.length, tab.pinned ? 0 : pinned), tab.pinned ? pinned : this.tabs.length)
@@ -271,18 +407,21 @@ export class BrowserPane {
     this.activeId = tab.id
     const view = tab.view ?? this.load(tab)
     this.paintPageBackdrop(view)
+    const partner = this.splitPartner(tab)
+    if (partner && !partner.view) this.load(partner)
     // The new page goes up before the old one comes down, so the stage is never empty.
     this.place()
-    if (previous && previous !== tab && previous.view) conceal(this.window, previous.view)
     // A tab out of sight stops scrolling and waits, in its place, for the reader to come back.
-    if (previous && previous !== tab) void this.reading.pause(previous.view?.webContents)
+    if (previous && previous !== tab && !this.sharesSplit(previous, tab)) void this.reading.pause(previous.view?.webContents)
     this.suggestions.hide()
+    this.pageZoom.apply(view.webContents)
     if (focusPage) view.webContents.focus()
     this.publish()
   }
 
   private closeTab(tab: Tab | null): void {
     if (!tab) return
+    this.unlinkSplit(tab)
     const index = this.tabs.indexOf(tab)
     if (!isNewTabUrl(tab.url)) {
       this.closed.push({ url: tab.url, title: tab.title, favicon: tab.favicon, pinned: tab.pinned, index })
@@ -329,11 +468,6 @@ export class BrowserPane {
     this.publish()
   }
 
-  private mute(tab: Tab | null, muted: boolean): void {
-    tab?.view?.webContents.setAudioMuted(muted)
-    this.publish()
-  }
-
   private step(by: number): void {
     const index = this.tabs.findIndex((tab) => tab.id === this.activeId)
     this.activate(this.tabs[(index + by + this.tabs.length) % this.tabs.length] ?? null, true)
@@ -352,16 +486,111 @@ export class BrowserPane {
       this.restore()
     }
     this.place()
+    this.warmRestoredTabs()
   }
 
   /** Put the active tab's page where the UI wants it, or out of sight while the browser is hidden. */
   private place(): void {
-    const view = this.active?.view
-    if (!view) return
-    if (this.bounds) reveal(view, this.bounds)
-    else conceal(this.window, view)
+    const bounds = this.bounds
+    if (!bounds) {
+      for (const tab of this.tabs) if (tab.view) conceal(this.window, tab.view, !isBlankTabUrl(tab.url) && isNewTabUrl(tab.url))
+      this.fill.place()
+      return
+    }
+    const active = this.active
+    if (!active?.view) {
+      this.fill.place()
+      return
+    }
+    const partner = this.splitPartner(active)
+    if (partner?.view) {
+      const [left, right] = this.tabs.indexOf(active) < this.tabs.indexOf(partner) ? [active, partner] : [partner, active]
+      const half = Math.floor((bounds.width - SPLIT_GAP) / 2)
+      reveal(left.view!, { x: bounds.x, y: bounds.y, width: half, height: bounds.height })
+      reveal(right.view!, {
+        x: bounds.x + half + SPLIT_GAP,
+        y: bounds.y,
+        width: bounds.width - half - SPLIT_GAP,
+        height: bounds.height
+      })
+      for (const tab of this.tabs) if (tab.view && tab !== left && tab !== right) {
+        conceal(this.window, tab.view, !isBlankTabUrl(tab.url) && isNewTabUrl(tab.url))
+      }
+    } else {
+      reveal(active.view, bounds)
+      for (const tab of this.tabs) if (tab.view && tab !== active) {
+        conceal(this.window, tab.view, !isBlankTabUrl(tab.url) && isNewTabUrl(tab.url))
+      }
+    }
     // The fill chip goes with its page: beside its field, or out of sight with it.
     this.fill.place()
+  }
+
+  /** Where a tab's native view sits when it is on screen, for overlays such as the fill chip. */
+  private viewBounds(contents: WebContents): Rectangle | null {
+    const bounds = this.bounds
+    if (!bounds) return null
+    const tab = this.tabs.find((entry) => entry.view?.webContents === contents)
+    const active = this.active
+    if (!tab || !active?.view) return null
+    const partner = this.splitPartner(active)
+    if (!partner?.view) return tab.id === active.id ? bounds : null
+    if (tab.id !== active.id && tab.id !== partner.id) return null
+    const left = this.tabs.indexOf(active) < this.tabs.indexOf(partner) ? active : partner
+    const half = Math.floor((bounds.width - SPLIT_GAP) / 2)
+    if (tab === left) return { x: bounds.x, y: bounds.y, width: half, height: bounds.height }
+    return { x: bounds.x + half + SPLIT_GAP, y: bounds.y, width: bounds.width - half - SPLIT_GAP, height: bounds.height }
+  }
+
+  private splitPartner(tab: Tab): Tab | null {
+    if (!tab.splitWith) return null
+    const partner = this.find(tab.splitWith)
+    if (!partner || partner.splitWith !== tab.id) {
+      tab.splitWith = null
+      if (partner) partner.splitWith = null
+      return null
+    }
+    return partner
+  }
+
+  private sharesSplit(a: Tab, b: Tab): boolean {
+    const partner = this.splitPartner(a)
+    return partner === b
+  }
+
+  private unlinkSplit(tab: Tab): void {
+    const partner = this.splitPartner(tab)
+    tab.splitWith = null
+    if (partner) partner.splitWith = null
+  }
+
+  /** The tab beside this one to split with, or a new tab inserted there. */
+  private splitNeighbor(tab: Tab, side: 'left' | 'right'): Tab {
+    const index = this.tabs.indexOf(tab)
+    if (side === 'right') {
+      const next = this.tabs[index + 1]
+      if (next && !next.pinned && !this.splitPartner(next)) return next
+      return this.createTab({ index: index + 1 })
+    }
+    const previous = this.tabs[index - 1]
+    if (previous && !previous.pinned && !this.splitPartner(previous)) return previous
+    return this.createTab({ index })
+  }
+
+  private splitTab(tab: Tab, side: 'left' | 'right'): void {
+    if (tab.pinned || this.splitPartner(tab)) return
+    const partner = this.splitNeighbor(tab, side)
+    tab.splitWith = partner.id
+    partner.splitWith = tab.id
+    if (!partner.view) this.load(partner)
+    this.activate(tab, false)
+  }
+
+  private unsplitTab(tab: Tab): void {
+    if (!this.splitPartner(tab)) return
+    this.unlinkSplit(tab)
+    this.place()
+    this.publish()
   }
 
   // The constructor gives the session Chrome's plain user agent, which reaches the User-Agent
@@ -381,12 +610,15 @@ export class BrowserPane {
       if (contents.isDestroyed() || this.closing.has(contents) || contents.isDevToolsOpened()) return
       try {
         if (!contents.debugger.isAttached()) contents.debugger.attach('1.3')
+        wireBrowserDialogs(contents)
         // Scripts for new documents only run while the Page domain is on; the domain itself is not
         // visible to pages. The script fills window.chrome as Chrome has it (chrome-object.ts) in
         // every frame, and `runImmediately` covers a document that already exists.
         await contents.debugger.sendCommand('Page.enable')
         if (contents.isDestroyed() || this.closing.has(contents)) return
         await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: CHROME_OBJECT_SCRIPT, runImmediately: true })
+        // Hover preloading (browser-preload.ts), from a world of its own so the page sees no globals.
+        await contents.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: PRELOAD_SCRIPT, worldName: 'rocket-preload', runImmediately: true })
         if (contents.isDestroyed() || this.closing.has(contents)) return
         // acceptLanguage here is what sets navigator.languages, which Electron otherwise reads as
         // ["en-US", "en", "en"]; the Accept-Language header stays the session's, already Chrome's.
@@ -442,7 +674,13 @@ export class BrowserPane {
         for (const name of parseAcceptCh(accept)) wanted.add(name)
         askedFor.set(key, wanted)
       }
-      done({})
+      // A page's CSP would refuse the injected preload rule; allow that one kind of script. Every
+      // response, since a prefetched page may not arrive marked as a main frame.
+      const policies = Object.keys(details.responseHeaders ?? {}).filter((name) => name.toLowerCase() === 'content-security-policy')
+      if (!policies.length) return done({})
+      const responseHeaders = { ...details.responseHeaders }
+      for (const name of policies) responseHeaders[name] = responseHeaders[name].map(allowSpeculationRules)
+      done({ responseHeaders })
     })
   }
 
@@ -452,10 +690,13 @@ export class BrowserPane {
     // off. A page loading, redirecting or navigating itself, even in a hidden tab, would take the
     // keyboard from the address field mid-word. The navigations the user starts focus the page.
     const view = new WebContentsView({
-      webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, focusOnNavigation: false }
+      // The preload exposes the new tab page's settings bridge on that page alone (newtab.cjs).
+      webPreferences: { preload: join(dirname(fileURLToPath(import.meta.url)), '../preload/newtab.cjs'), additionalArguments: [`--rocket-newtab-url=${NEW_TAB_URL}`], partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, focusOnNavigation: false }
     })
     this.adopt(tab, view)
-    void this.loadPresented(view.webContents, tab.url)
+    // Include the priming document: its stop-loading event is too early to start another tab.
+    this.pendingLoads.add(tab)
+    void this.loadPresented(view.webContents, tab.url).finally(() => this.pendingLoads.delete(tab))
     return view
   }
 
@@ -467,7 +708,8 @@ export class BrowserPane {
   /** Make a view this tab's page: put it in the window, out of sight, and follow what it does. */
   private adopt(tab: Tab, view: WebContentsView): void {
     tab.view = view
-    view.setBorderRadius(8)
+    // Native views paint above CSS clipping; match the inside of the browser card's 12px border.
+    view.setBorderRadius(11)
     this.paintPageBackdrop(view)
     this.window.contentView.addChildView(view)
     // The dropdown's view stays the top one. (Inserting the tab beneath it by index instead
@@ -479,6 +721,17 @@ export class BrowserPane {
     conceal(this.window, view)
 
     const contents = view.webContents
+    contents.on('dom-ready', () => {
+      // User-origin CSS also covers image documents and survives author styles on websites.
+      void contents.insertCSS(BROWSER_SCROLLBAR_CSS, { cssOrigin: 'user' }).catch(() => {
+        // A tab may close or navigate again before Chromium accepts the stylesheet.
+      })
+    })
+    contents.on('focus', () => {
+      this.userActivity()
+      const owner = this.tabs.find((entry) => entry.view?.webContents === contents)
+      if (owner && owner.id !== this.activeId) this.activate(owner, false)
+    })
     this.watchPage(contents)
     this.presenting.set(contents, this.presentAsChrome(contents))
     const history = this.suggestions.history
@@ -491,7 +744,6 @@ export class BrowserPane {
     }
     contents.on('did-start-loading', changed)
     contents.on('did-stop-loading', changed)
-    contents.on('audio-state-changed', changed)
     contents.on('did-navigate', (_event, url) => {
       // Reading belongs to the page it started on, and a fill to the fields it was filling.
       this.reading.forget(contents)
@@ -518,6 +770,8 @@ export class BrowserPane {
       if (urls[0]) void this.loadFavicon(tab, urls[0])
     })
     contents.on('render-process-gone', () => this.reading.forget(contents))
+    this.pageZoom.attach(contents)
+    this.pageZoom.apply(contents)
     contents.on('before-input-event', (event, input) => {
       // Esc stops reading and still reaches the page, which may have its own use for it.
       // Esc stops a fill in flight in this page; the page does not see that one.
@@ -602,6 +856,14 @@ export class BrowserPane {
 
   // ── Keyboard and menus ──────────────────────────────────────────────
 
+  /** Home is persistent local UI; reloading would discard its painted background. */
+  private reloadTab(tab: Tab | null, ignoreCache = false): void {
+    if (!tab || isNewTabUrl(tab.url)) return
+    const contents = (tab.view ?? this.load(tab)).webContents
+    if (ignoreCache) contents.reloadIgnoringCache()
+    else contents.reload()
+  }
+
   /** Chromium's tab and navigation shortcuts. */
   private onKey(event: Event, input: Input): void {
     if (input.type !== 'keyDown') return
@@ -618,9 +880,9 @@ export class BrowserPane {
       if (input.shift) {
         if (key === 't') return () => this.reopenClosed()
         if (key === 'tab') return () => this.step(-1)
-        if (key === 'r') return () => contents?.reloadIgnoringCache()
+        if (key === 'r') return () => this.reloadTab(this.active, true)
         if (key === 'i') return () => contents?.openDevTools({ mode: 'detach' })
-        if (key === '+') return () => this.zoom(1)
+        if (key === '+') return () => this.zoomPage(1)
         return null
       }
       if (key === 't') return () => this.newTab()
@@ -628,10 +890,10 @@ export class BrowserPane {
       if (key === 'tab' || key === 'pagedown') return () => this.step(1)
       if (key === 'pageup') return () => this.step(-1)
       if (key === 'l') return () => this.focusAddress()
-      if (key === 'r') return () => contents?.reload()
-      if (key === '=' || key === '+') return () => this.zoom(1)
-      if (key === '-') return () => this.zoom(-1)
-      if (key === '0') return () => contents?.setZoomLevel(0)
+      if (key === 'r') return () => this.reloadTab(this.active)
+      if (key === '=' || key === '+') return () => this.zoomPage(1)
+      if (key === '-') return () => this.zoomPage(-1)
+      if (key === '0') return () => this.resetPageZoom()
       if (/^[1-8]$/.test(key)) return () => this.activate(this.tabs[Number(key) - 1] ?? null, true)
       if (key === '9') return () => this.activate(this.tabs.at(-1) ?? null, true)
       return null
@@ -647,30 +909,38 @@ export class BrowserPane {
       return null
     }
     if (!input.alt && !input.control && !input.meta) {
-      if (key === 'f5') return () => contents?.reload()
+      if (key === 'f5') return () => this.reloadTab(this.active, input.shift)
       if (key === 'f6') return () => this.focusAddress()
       if (key === 'f12') return () => contents?.openDevTools({ mode: 'detach' })
     }
     return null
   }
 
-  private zoom(by: number): void {
-    const contents = this.active?.view?.webContents
-    contents?.setZoomLevel(Math.min(Math.max(contents.getZoomLevel() + by * 0.5, -3), 4))
+  private zoomPage(in_: number): void {
+    this.pageZoom.nudge(this.active?.view?.webContents ?? null, in_ > 0, this.size)
+  }
+
+  private resetPageZoom(): void {
+    this.pageZoom.reset(this.active?.view?.webContents ?? null, this.size)
   }
 
   private tabMenu(tab: Tab | null): void {
     if (!tab) return
     const index = this.tabs.indexOf(tab)
-    const contents = tab.view?.webContents
-    const muted = contents?.isAudioMuted() ?? false
+    const split = this.splitPartner(tab)
     Menu.buildFromTemplate([
       { label: 'New tab to the right', click: () => this.newTab(undefined, index + 1) },
       { type: 'separator' },
-      { label: 'Reload', click: () => (tab.view ?? this.load(tab)).webContents.reload() },
+      ...(split
+        ? [{ label: 'Unsplit tab', click: () => this.unsplitTab(tab) } satisfies MenuItemConstructorOptions]
+        : [
+          { label: 'Split tab to the right', enabled: !tab.pinned, click: () => this.splitTab(tab, 'right') },
+          { label: 'Split tab to the left', enabled: !tab.pinned, click: () => this.splitTab(tab, 'left') }
+        ]),
+      { type: 'separator' },
+      { label: 'Reload', enabled: !isNewTabUrl(tab.url), click: () => this.reloadTab(tab) },
       { label: 'Duplicate', click: () => this.activate(this.createTab({ url: tab.url, title: tab.title, favicon: tab.favicon, index: index + 1 }), true) },
       { label: tab.pinned ? 'Unpin' : 'Pin', click: () => this.pin(tab, !tab.pinned) },
-      { label: muted ? 'Unmute site' : 'Mute site', enabled: Boolean(contents), click: () => this.mute(tab, !muted) },
       { type: 'separator' },
       { label: 'Close', click: () => this.closeTab(tab) },
       {
@@ -697,7 +967,6 @@ export class BrowserPane {
     if (contents.isDestroyed()) return
     const beside = this.tabs.indexOf(tab) + 1
     const items: MenuItemConstructorOptions[] = [...fillItems]
-    const selection = params.selectionText.trim()
     if (params.linkURL) {
       items.push(
         { label: 'Open link in new tab', click: () => void this.load(this.createTab({ url: params.linkURL, index: beside })) },
@@ -705,35 +974,18 @@ export class BrowserPane {
         { type: 'separator' }
       )
     }
-    if (params.mediaType === 'image') {
-      items.push(
-        { label: 'Open image in new tab', click: () => this.newTab(params.srcURL, beside) },
-        { label: 'Copy image', click: () => contents.copyImageAt(params.x, params.y) },
-        { label: 'Copy image address', click: () => clipboard.writeText(params.srcURL) },
-        { type: 'separator' }
-      )
-    }
-    if (params.isEditable) {
-      items.push(
-        { label: 'Cut', enabled: params.editFlags.canCut, click: () => contents.cut() },
-        { label: 'Copy', enabled: params.editFlags.canCopy, click: () => contents.copy() },
-        { label: 'Paste', enabled: params.editFlags.canPaste, click: () => contents.paste() },
-        { label: 'Select all', enabled: params.editFlags.canSelectAll, click: () => contents.selectAll() },
-        { type: 'separator' }
-      )
-    } else if (selection) {
-      const shown = selection.length > 30 ? `${selection.slice(0, 30)}…` : selection
-      items.push(
-        { label: 'Copy', click: () => contents.copy() },
-        { label: `Search Google for “${shown}”`, click: () => this.newTab(`https://www.google.com/search?q=${encodeURIComponent(selection)}`, beside) },
-        { type: 'separator' }
-      )
-    }
+    const editItems = editContextMenuItems(contents, params, {
+      links: false,
+      openTab: (url) => this.newTab(url, beside),
+      openImageInTab: true,
+      onSearch: (query) => this.newTab(`https://www.google.com/search?q=${encodeURIComponent(query)}`, beside)
+    })
+    if (editItems.length) items.push(...editItems, { type: 'separator' })
     if (items.length === fillItems.length) {
       items.push(
         { label: 'Back', enabled: contents.navigationHistory.canGoBack(), click: () => contents.navigationHistory.goBack() },
         { label: 'Forward', enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
-        { label: 'Reload', click: () => contents.reload() },
+        { label: 'Reload', enabled: !isNewTabUrl(tab.url), click: () => this.reloadTab(tab) },
         { type: 'separator' }
       )
     }
@@ -762,10 +1014,19 @@ export class BrowserPane {
     try {
       const result = await importCookies(session.fromPartition(PARTITION), source, host)
       const where = host ? `for ${host}` : 'for all sites'
-      const extra = result.skipped ? ` ${result.skipped} were skipped.` : ''
+      let message = `Imported ${result.imported} cookies from ${source.label} ${where}.`
+      if (result.skipped) {
+        message += ` ${result.skipped} were skipped because they could not be decrypted or written.`
+      }
+      if (result.partitionSkipped) {
+        message += ` ${result.partitionSkipped} partitioned cookies were left in the source browser because their site scope cannot be preserved. Complete any verification inside Rocket.`
+      }
+      if (result.keyringFallbackUsed) {
+        message += ' Your login keyring was unavailable, so the default encryption key was used and some cookies may have been skipped.'
+      }
       void dialog.showMessageBox(this.window, {
         type: 'info',
-        message: `Imported ${result.imported} cookies from ${source.label} ${where}.${extra}`,
+        message,
         detail: 'Reload the page to use the imported session.',
         buttons: ['Reload', 'Close'],
         defaultId: 0,
@@ -786,21 +1047,20 @@ export class BrowserPane {
 
   private snapshot(tab: Tab): BrowserTab {
     const contents = tab.view?.webContents
-    const blank = isBlankTabUrl(tab.url)
+    const blank = isNewTabUrl(tab.url)
     return {
       id: tab.id,
       url: blank ? '' : tab.url,
-      title: blank ? 'New Tab' : tab.title || tab.url,
+      title: blank ? 'Home' : tab.title || tab.url,
       favicon: blank ? null : tab.favicon,
       loading: contents?.isLoading() ?? false,
       canGoBack: contents?.navigationHistory.canGoBack() ?? false,
       canGoForward: contents?.navigationHistory.canGoForward() ?? false,
       pinned: tab.pinned,
-      audible: contents?.isCurrentlyAudible() ?? false,
-      muted: contents?.isAudioMuted() ?? false,
       agent: tab.agent,
       reading: this.reading.of(contents),
-      filling: this.fill.filling(contents)
+      filling: this.fill.filling(contents),
+      splitId: this.splitPartner(tab)?.id ?? null
     }
   }
 
@@ -815,7 +1075,13 @@ export class BrowserPane {
   private flush(): void {
     this.publishQueued = false
     if (this.disposed || this.window.isDestroyed() || !this.restored) return
-    const state: BrowserState = { tabs: this.tabs.map((tab) => this.snapshot(tab)), activeId: this.activeId, readingSpeed: this.reading.speed }
+    const state: BrowserState = {
+      tabs: this.tabs.map((tab) => this.snapshot(tab)),
+      activeId: this.activeId,
+      readingSpeed: this.reading.speed,
+      browserZoom: this.pageZoom.factor(),
+      appearance: { accent: this.appearance.accent, theme: this.appearance.theme }
+    }
     this.window.webContents.send('rocket:browser-state', state)
     if (this.saveWanted) this.saveSoon()
     this.saveWanted = false
@@ -839,10 +1105,18 @@ export class BrowserPane {
     if (!this.restored) return
     // A model's working tabs are not part of the user's session.
     const kept = this.tabs.filter((tab) => !tab.agent)
-    const tabs: SavedTab[] = kept.map(({ url, title, favicon, pinned }) => ({ url, title, favicon, pinned }))
+    const tabs: SavedTab[] = kept.map((tab, index) => {
+      const partner = this.splitPartner(tab)
+      const partnerIndex = partner ? kept.indexOf(partner) : -1
+      const row: SavedTab = { url: tab.url, title: tab.title, favicon: tab.favicon, pinned: tab.pinned }
+      if (partnerIndex > index) row.split = partnerIndex
+      return row
+    })
     try {
       const active = Math.max(0, kept.findIndex((tab) => tab.id === this.activeId))
-      writeFileSync(this.sessionFile, JSON.stringify({ active, tabs, readingSpeed: this.reading.speed }))
+      writeFileSync(this.sessionFile, JSON.stringify({
+        active, tabs, readingSpeed: this.reading.speed, browserZoom: this.pageZoom.factor()
+      }))
     } catch {
       // The session is a convenience; the browser works without it.
     }

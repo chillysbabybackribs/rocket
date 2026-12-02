@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clientHintHeaders, completeAddress, parseAcceptCh, plainUserAgent, userAgentMetadata } from './browser-url.ts'
+import { clientHintHeaders, completeAddress, parseAcceptCh, plainUserAgent, sameBrowserDocument, userAgentMetadata } from './browser-url.ts'
 
 const DEFAULT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Rocket/0.1.0 Chrome/152.0.7977.130 Electron/44.5.1 Safari/537.36'
 
@@ -114,4 +114,14 @@ test('nothing is filled in for a search, a scheme, a finished address or an unkn
   assert.equal(completeAddress('github.com', pages, 0), null)
   assert.equal(completeAddress('youtu', pages, 0), null)
   assert.equal(completeAddress('', pages, 0), null)
+})
+
+test('sameBrowserDocument matches path and query but not hash, and ignores trailing slashes', () => {
+  const hn = 'https://news.ycombinator.com/show?p=2'
+  assert.equal(sameBrowserDocument(hn, 'https://news.ycombinator.com/show?p=2'), true)
+  assert.equal(sameBrowserDocument(`${hn}#top`, hn), true)
+  assert.equal(sameBrowserDocument('https://news.ycombinator.com/show/', 'https://news.ycombinator.com/show'), true)
+  assert.equal(sameBrowserDocument(hn, 'https://news.ycombinator.com/show?p=3'), false)
+  assert.equal(sameBrowserDocument(hn, 'https://news.ycombinator.com/show'), false)
+  assert.equal(sameBrowserDocument('about:blank', hn), false)
 })

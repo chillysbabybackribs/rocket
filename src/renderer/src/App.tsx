@@ -1,20 +1,30 @@
+import { PhoneSetup } from './components/PhoneSetup.tsx'
+import { ChatHeader } from './components/ChatHeader.tsx'
+import './phone.css'
 import { addDraftFiles, ATTACHMENT_DRAG_TYPE, updateDraft } from './drafts.ts'
 import './images.css'
 import './library.css'
-import { useEffect, useRef, useState } from 'react'
+import './tools.css'
+import './history.css'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Images, X } from 'lucide-react'
 import { act } from './app-map.ts'
 import { PaneContext, usePane, usePaneChatId, usePaneView } from './pane.ts'
-import { dismissError, focusedChatId, paneAt, setBrowserWidth, setSideWidth, useApp } from './store.ts'
-import { ArtifactPanel } from './components/ArtifactPanel.tsx'
+import {
+  dismissError, paneAt, paneColumnOf,
+  setBrowserOpen, setColumnWidths, sidePanelOpen, useApp
+} from './store.ts'
+import { columnLayout, resizeColumns, COLUMN_GAP, type ColumnLayout } from './column-layout.ts'
+import { bindShellShortcuts } from './shell-shortcuts.ts'
 import { AttachmentNotice, copyTo } from './components/AttachmentMenu.tsx'
-import { BrowserPanel } from './components/BrowserPanel.tsx'
-import { LibraryPanel } from './components/LibraryPanel.tsx'
+import { SidePanel } from './components/SidePanel.tsx'
+import { WindowBar } from './components/WindowControls.tsx'
+import { Clock } from './components/Clock.tsx'
+import { UsageLine } from './components/UsageLine.tsx'
 import { Composer } from './components/Composer.tsx'
-import { PlanDrawer } from './components/PlanDrawer.tsx'
-import { TitleStrip } from './components/TitleStrip.tsx'
+import { Launch } from './components/Launch.tsx'
 import { Transcript } from './components/Transcript.tsx'
-
+import { DeletedNotice, HistoryPalette } from './components/History.tsx'
 function greeting(): string {
   const hour = new Date().getHours()
   if (hour < 5) return 'Still up?'
@@ -23,140 +33,67 @@ function greeting(): string {
   return 'Good evening'
 }
 
-const SIDE_MIN = 320
-const CHAT_MIN = 300
-
-/** The chat with a side panel (plan drawer), split with a draggable divider. */
-function Split({ side, children }: { side: React.ReactNode; children: React.ReactNode }) {
-  const width = useApp((state) => state.sideWidth)
-  const alone = useApp((state) => state.panes.length === 1)
-  const split = useRef<HTMLDivElement>(null)
-  const shown = alone ? side : null
-
-  const drag = (event: React.PointerEvent<HTMLDivElement>): void => {
-    const handle = event.currentTarget
-    handle.setPointerCapture(event.pointerId)
-    handle.classList.add('is-dragging')
-    let last = width
-    const move = (moved: PointerEvent): void => {
-      const box = split.current!.getBoundingClientRect()
-      last = Math.round(Math.max(SIDE_MIN, Math.min(box.width - CHAT_MIN, box.right - moved.clientX)))
-      setSideWidth(last, false)
-    }
-    const up = (): void => {
-      handle.classList.remove('is-dragging')
-      handle.removeEventListener('pointermove', move)
-      handle.removeEventListener('pointerup', up)
-      setSideWidth(last, true)
-    }
-    handle.addEventListener('pointermove', move)
-    handle.addEventListener('pointerup', up)
+function ColumnDivider({ layout, index }: { layout: ColumnLayout; index: number }) {
+  const cleanup = useRef<(() => void) | null>(null)
+  useEffect(() => () => cleanup.current?.(), [])
+  const save = (widths: number[], persist = true): void => {
+    const browser = layout.columns.indexOf('browser')
+    const east = layout.columns.indexOf('east')
+    setColumnWidths({
+      ...(browser >= 0 ? { browserWidth: widths[browser]! } : {}),
+      ...(east >= 0 ? { eastWidth: widths[east]! } : {})
+    }, persist)
   }
-
-  return (
-    <div ref={split} className={`pane-split${shown ? ' is-split' : ''}`} style={{ '--side-width': `${width}px` } as React.CSSProperties}>
-      <div className="goal-chat">{children}</div>
-      {shown && (
-        <>
-          <div className="goal-divider" role="separator" aria-orientation="vertical" aria-label="Resize the side pane" onPointerDown={drag} />
-          {shown}
-        </>
-      )}
-    </div>
-  )
-}
-
-const CHAT_PANEL_MIN = 380
-const CHAT_PANEL_SIDE_MIN = 640
-const BROWSER_PANEL_MIN = 360
-const APP_GAP = 8
-
-function AppDivider({ appRef }: { appRef: React.RefObject<HTMLDivElement | null> }) {
-  const browserWidth = useApp((state) => state.browserWidth)
-  const hasSide = useApp((state) => {
-    if (state.panes.length !== 1) return false
-    const chatId = focusedChatId(state)
-    return chatId !== null && state.views[chatId]?.planTurnId != null
-  })
-  const drag = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (event.button !== 0) return
-    const handle = event.currentTarget
-    handle.setPointerCapture(event.pointerId)
-    handle.classList.add('is-dragging')
-    document.body.classList.add('is-resizing')
-
-    const appEl = appRef.current
-    const appBox = appEl ? appEl.getBoundingClientRect() : { width: window.innerWidth, right: window.innerWidth }
-    const chatMin = hasSide ? CHAT_PANEL_SIDE_MIN : CHAT_PANEL_MIN
-    const sideMin = BROWSER_PANEL_MIN
-    const totalAvailable = appBox.width - APP_GAP * 2 - APP_GAP
-    const maxSide = Math.max(sideMin, totalAvailable - chatMin)
-
-    let last = browserWidth ?? Math.round(appBox.right - APP_GAP - event.clientX - APP_GAP / 2)
-
-    const move = (moved: PointerEvent): void => {
-      const target = appBox.right - APP_GAP - moved.clientX - Math.round(APP_GAP / 2)
-      last = Math.round(Math.max(sideMin, Math.min(maxSide, target)))
-      setBrowserWidth(last, false)
-    }
-
-    const up = (ended: PointerEvent): void => {
-      handle.classList.remove('is-dragging')
-      document.body.classList.remove('is-resizing')
-      handle.removeEventListener('pointermove', move)
-      handle.removeEventListener('pointerup', up)
-      handle.removeEventListener('pointercancel', up)
-      try {
-        handle.releasePointerCapture(ended.pointerId)
-      } catch {
-        // Pointer capture may have already ended
+  const reset = (): void => setColumnWidths({ browserWidth: null, eastWidth: null })
+  return <div className="app-divider" role="separator" aria-orientation="vertical"
+    aria-label={`Resize ${layout.columns[index]} and ${layout.columns[index + 1]} panes`}
+    aria-valuemin={Math.round(layout.minimums[index]!)}
+    aria-valuemax={Math.round(layout.widths[index]! + layout.widths[index + 1]! - layout.minimums[index + 1]!)}
+    aria-valuenow={Math.round(layout.widths[index]!)}
+    title="Drag to resize · Double-click to balance columns" tabIndex={0}
+    onDoubleClick={reset}
+    onKeyDown={event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        save(resizeColumns(layout, index, (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 50 : 20)))
+      } else if (event.key === 'Home' || event.key === 'Enter') {
+        event.preventDefault()
+        reset()
       }
-      setBrowserWidth(last, true)
-    }
-
-    handle.addEventListener('pointermove', move)
-    handle.addEventListener('pointerup', up)
-    handle.addEventListener('pointercancel', up)
-  }
-
-  const reset = (): void => {
-    setBrowserWidth(null, true)
-  }
-
-  return (
-    <div
-      className="app-divider"
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize chat and browser panes"
-      title="Drag to resize · Double-click to reset"
-      tabIndex={0}
-      onPointerDown={drag}
-      onDoubleClick={reset}
-      onKeyDown={(event) => {
-        const appEl = appRef.current
-        const appBox = appEl ? appEl.getBoundingClientRect() : { width: window.innerWidth, right: window.innerWidth }
-        const chatMin = hasSide ? CHAT_PANEL_SIDE_MIN : CHAT_PANEL_MIN
-        const sideMin = BROWSER_PANEL_MIN
-        const totalAvailable = appBox.width - APP_GAP * 2 - APP_GAP
-        const maxSide = Math.max(sideMin, totalAvailable - chatMin)
-        const current = browserWidth ?? (event.currentTarget.nextElementSibling ? Math.round(event.currentTarget.nextElementSibling.getBoundingClientRect().width) : Math.round(totalAvailable * 0.5))
-
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault()
-          const next = Math.round(Math.max(sideMin, Math.min(maxSide, current + 20)))
-          setBrowserWidth(next, true)
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault()
-          const next = Math.round(Math.max(sideMin, Math.min(maxSide, current - 20)))
-          setBrowserWidth(next, true)
-        } else if (event.key === 'Home' || event.key === 'Enter') {
-          event.preventDefault()
-          reset()
-        }
-      }}
-    />
-  )
+    }}
+    onPointerDown={event => {
+      if (event.button !== 0) return
+      cleanup.current?.()
+      event.preventDefault()
+      const handle = event.currentTarget
+      const start = event.clientX
+      handle.setPointerCapture(event.pointerId)
+      handle.classList.add('is-dragging')
+      document.body.classList.add('is-resizing')
+      let last: number[] | null = null
+      const move = (moved: PointerEvent): void => {
+        last = resizeColumns(layout, index, moved.clientX - start)
+        save(last, false)
+      }
+      const end = (): void => {
+        handle.removeEventListener('pointermove', move)
+        handle.removeEventListener('pointerup', end)
+        handle.removeEventListener('pointercancel', end)
+        handle.removeEventListener('lostpointercapture', end)
+        window.removeEventListener('blur', end)
+        handle.classList.remove('is-dragging')
+        document.body.classList.remove('is-resizing')
+        if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId)
+        cleanup.current = null
+        if (last) save(last)
+      }
+      cleanup.current = end
+      handle.addEventListener('pointermove', move)
+      handle.addEventListener('pointerup', end)
+      handle.addEventListener('pointercancel', end)
+      handle.addEventListener('lostpointercapture', end)
+      window.addEventListener('blur', end)
+    }} />
 }
 
 function ChatPane() {
@@ -165,11 +102,11 @@ function ChatPane() {
   const paneKey = useApp(state => paneAt(state, pane).key)
   const draftKey = chatId ?? `new:${paneKey}`
   const [dropping, setDropping] = useState<false | 'copy' | 'files'>(false)
-  const chat = useApp((state) => state.chats.find((entry) => entry.id === chatId) ?? null)
+  const chat = useApp((state) => state.chats.find((entry) => entry.id === chatId) ?? (chatId ? state.workerChats[chatId] : undefined) ?? null)
   const hasTurns = usePaneView((view) => view.turns.length > 0)
-  const planTurn = usePaneView((view) => view.turns.find((turn) => turn.id === view.planTurnId) ?? null)
-  const planUserId = usePaneView((view) => (view.planTurnId ? view.turnItems[view.planTurnId]?.[0] : undefined))
   const focused = useApp((state) => state.focused === pane)
+  // Outlined behind the chat history while a pick there would open in this pane.
+  const historyTarget = useApp((state) => state.panes.length > 1 && state.history?.target === pane)
   const empty = !chat || !hasTurns
   const focus = (): void => { void act('pane.focus', { pane }) }
 
@@ -179,7 +116,6 @@ function ChatPane() {
       <div className="welcome">
         <h1 className="welcome-title">{greeting()}</h1>
         <Composer key={chatId ?? 'new'} placeholder="How can I help you today?" />
-        <p className="welcome-hint">Pick a provider and model for each message. They all share the conversation.</p>
       </div>
     )
   } else {
@@ -188,22 +124,10 @@ function ChatPane() {
         <Composer key={chatId ?? 'new'} placeholder="Reply…" />
       </div>
     )
-    body = planTurn
-      ? (
-        <Split side={<PlanDrawer turn={planTurn} userItemId={planUserId} />}>
-          <Transcript />
-          {composer}
-        </Split>
-      )
-      : (
-        <>
-          <Transcript />
-          {composer}
-        </>
-      )
+    body = <><Transcript />{composer}</>
   }
   return (
-    <section data-pane-index={usePane()} className={`pane${empty ? ' is-empty' : ''}${focused ? ' is-focused' : ''}`} aria-label={chat?.title ?? 'New chat'} onPointerDownCapture={focus} onFocusCapture={focus}
+    <section data-pane-index={usePane()} className={`pane${empty ? ' is-empty' : ''}${focused ? ' is-focused' : ''}${historyTarget ? ' is-history-target' : ''}`} aria-label={chat?.title ?? 'New chat'} onPointerDownCapture={focus} onFocusCapture={focus}
       onDragOver={event => {
         if (event.dataTransfer.types.includes('Files') || event.dataTransfer.types.includes(ATTACHMENT_DRAG_TYPE)) {
           event.preventDefault()
@@ -222,6 +146,8 @@ function ChatPane() {
           try { copyTo(JSON.parse(existing), draftKey, chat?.title ?? 'the new chat') } catch { updateDraft(draftKey, { error: 'This attachment could not be added. Choose the file again.' }) }
         } else addDraftFiles(draftKey, Array.from(event.dataTransfer.files))
       }}>
+      <Launch />
+      <ChatHeader />
       {body}
       {dropping && (
         <div className="image-drop-target">
@@ -235,12 +161,12 @@ function ChatPane() {
   )
 }
 
-function ChatCard() {
+function ChatCard({ column, paneIndices }: { column: 'main' | 'east'; paneIndices: number[] }) {
   const panes = useApp((state) => state.panes)
   return (
-    <main className={`chat panes-${panes.length}`}>
-      {panes.map((pane, index) => (
-        <PaneContext.Provider key={pane.key} value={index}>
+    <main className={`chat chat-${column} panes-${paneIndices.length}`}>
+      {paneIndices.map((index) => (
+        <PaneContext.Provider key={panes[index]!.key} value={index}>
           <ChatPane />
         </PaneContext.Provider>
       ))}
@@ -256,31 +182,76 @@ export function App() {
     }
     window.addEventListener('dragover', preventNavigation)
     window.addEventListener('drop', preventNavigation)
+    const unbindShortcuts = bindShellShortcuts()
+    const unbindAgentFollow = window.rocket.browser.onAgentFollow(() => setBrowserOpen(true, false))
     return () => {
       window.removeEventListener('dragover', preventNavigation)
       window.removeEventListener('drop', preventNavigation)
+      unbindShortcuts()
+      unbindAgentFollow()
     }
   }, [])
   const artifact = useApp((state) => state.artifact)
   const browserOpen = useApp((state) => state.browserOpen)
   const libraryOpen = useApp((state) => state.libraryOpen)
+  const toolsOpen = useApp((state) => state.toolsOpen)
   const browserWidth = useApp((state) => state.browserWidth)
+  const eastWidth = useApp((state) => state.eastWidth)
   const error = useApp((state) => state.error)
-  const split = useApp((state) => {
-    if (state.panes.length !== 1) return false
-    const chatId = focusedChatId(state)
-    return chatId !== null && state.views[chatId]?.planTurnId != null
-  })
-  const sidePanel = artifact ? <ArtifactPanel /> : libraryOpen ? <LibraryPanel /> : browserOpen ? <BrowserPanel /> : null
-  const style = (browserWidth != null ? { '--browser-width': `${browserWidth}px` } : undefined) as React.CSSProperties | undefined
+  const paneLayout = useApp((state) => state.panes.map((pane, index) => `${index}:${paneColumnOf(pane)}`).join('|'))
+  const mainIndices = useMemo(() => {
+    const indices: number[] = []
+    for (const part of paneLayout.split('|')) {
+      if (!part) continue
+      const [raw, col] = part.split(':')
+      if (col === 'main') indices.push(Number(raw))
+    }
+    return indices
+  }, [paneLayout])
+  const eastIndices = useMemo(() => {
+    const indices: number[] = []
+    for (const part of paneLayout.split('|')) {
+      if (!part) continue
+      const [raw, col] = part.split(':')
+      if (col === 'east') indices.push(Number(raw))
+    }
+    return indices
+  }, [paneLayout])
+  const eastOpen = eastIndices.length > 0
+  const panelOpen = useApp(sidePanelOpen)
+  const [availableWidth, setAvailableWidth] = useState(0)
+  useLayoutEffect(() => {
+    const root = appRef.current!
+    const measure = (): void => {
+      const css = getComputedStyle(root)
+      setAvailableWidth(root.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(root)
+    return () => observer.disconnect()
+  }, [])
+  const layout = columnLayout({ width: availableWidth, mainCount: mainIndices.length,
+    eastCount: eastIndices.length, panel: panelOpen, browserWidth, eastWidth })
+  // Whole pixels, so 1px lines and icons inside the columns land on pixels instead of blurring.
+  const widths = layout.widths.map(Math.round)
+  widths[0] = widths[0]! + Math.round(layout.widths.reduce((a, b) => a + b, 0)) - widths.reduce((a, b) => a + b, 0)
+  const style = { gridTemplateColumns: widths.map(width => `${width}px`).join(` ${COLUMN_GAP}px `) }
 
   return (
-    <div ref={appRef} className={`app${libraryOpen && !artifact ? ' has-library' : ''}${browserOpen || artifact ? ' has-browser' : ''}${split ? ' has-side' : ''}`} style={style}>
-      <TitleStrip />
-      <ChatCard />
-      {sidePanel && <AppDivider appRef={appRef} />}
-      {sidePanel}
+    <div ref={appRef} className={`app${toolsOpen && !artifact ? ' has-tools' : libraryOpen && !artifact ? ' has-library' : ''}${browserOpen || artifact ? ' has-browser' : ''}${eastOpen ? ' has-east' : ''}`} style={style}>
+      <WindowBar />
+      <ChatCard column="main" paneIndices={mainIndices} />
+      {panelOpen && <ColumnDivider key={`main-${eastOpen}`} layout={layout} index={0} />}
+      {panelOpen && <SidePanel />}
+      {eastOpen && <ColumnDivider key={`east-${panelOpen}`} layout={layout} index={panelOpen ? 1 : 0} />}
+      {eastOpen && <ChatCard column="east" paneIndices={eastIndices} />}
+      <Clock />
+      <UsageLine />
       <AttachmentNotice />
+      <HistoryPalette />
+      <PhoneSetup />
+      <DeletedNotice />
       {error && (
         <div className="toast" role="alert">
           <span>{error}</span>

@@ -93,7 +93,7 @@ test('a Codex turn that fails, or that makes no picture, ends in a sentence sayi
   const failing = setup(() => ({ status: 'failed', error: 'Not signed in' }))
   await assert.rejects(failing.images.generate({ prompt: 'a kite' }, null), /Codex could not make the picture: Not signed in\. Check that Codex is signed in/)
   const silent = setup(() => ({ status: 'completed' }))
-  await assert.rejects(silent.images.generate({ prompt: 'a kite' }, null), /finished without making a picture\. Reword the request/)
+  await assert.rejects(silent.images.generate({ prompt: 'a kite' }, null), /automatic recovery attempt/)
   await assert.rejects(silent.images.generate({ prompt: '  ' }, null), /Say what the picture should show/)
   failing.store.close()
   silent.store.close()

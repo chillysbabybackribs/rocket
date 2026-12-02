@@ -1,6 +1,6 @@
 import type { ProviderAttachment } from '../attachments.ts'
 import type { Handoff } from '../handoff.ts'
-import { planItemId, type Item, type ModelInfo, type PlanStep, type ProviderId, type TurnStatus, type TurnTokens, type UsageSnapshot } from '../../shared/types.ts'
+import type { Item, ModelInfo, ProviderId, TurnStatus, TurnTokens, UsageSnapshot } from '../../shared/types.ts'
 
 // The one interface the hub talks to. An adapter owns its provider's process and session
 // mechanics and translates the provider's stream into transcript items; it knows nothing about
@@ -14,8 +14,10 @@ export type RunRequest = {
   cwd: string
   /** The provider's own session for this chat, or null to start one. */
   sessionId: string | null
-  /** The model to answer with, from this provider's `models()`; null leaves the provider's default. */
+  /** The model to answer with, from this provider's `models()`; null selects the provider's live default model. */
   model: string | null
+  /** One of that model's `efforts`; null or absent lets the adapter choose its strongest automatic level. */
+  effort?: string | null
   /** The user's message, as typed. */
   text: string
   /** The turns other providers answered since this provider's session last saw the chat. */
@@ -41,7 +43,11 @@ export type ToolBrief = { name: string; description: string; inputSchema: Record
 export type ToolEndpoint = {
   url: (provider: ProviderId, key: string) => string
   /** The tools served there, for a provider whose CLI does not put them in the model's prompt. */
-  list: () => ToolBrief[]
+  list: (provider?: ProviderId) => ToolBrief[]
+  /** Every non-Off tool served by tools/list for this provider, including _meta flags. */
+  served?: (provider: ProviderId) => (ToolBrief & { _meta?: Record<string, unknown> })[]
+  /** Whether any tool is deferred for this provider, so its CLI has to be let look tools up on demand. */
+  defers?: (provider: ProviderId) => boolean
   bind: (key: string, chatId: string) => void
   unbind: (key: string) => void
 } | null
@@ -116,22 +122,4 @@ export function unavailableUsage(provider: ProviderId, reason: string): UsageSna
 /** Item ids are scoped by turn so two providers' ids can never collide inside one chat. */
 export function itemId(turnId: string, providerItemId: string): string {
   return `${turnId}:${providerItemId}`
-}
-
-/**
- * A turn's plan from a provider's own list of steps, each with its text and the provider's word
- * for its state. Every provider says done and in-progress the same way up to spelling; anything
- * else is still to do. Null when the list is empty, so an empty update clears nothing.
- */
-export function planItem(turnId: string, entries: unknown, text: (entry: Record<string, unknown>) => string): Item | null {
-  if (!Array.isArray(entries)) return null
-  const steps: PlanStep[] = []
-  for (const value of entries) {
-    const entry = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
-    const line = text(entry).trim()
-    if (!line) continue
-    const status = String(entry.status ?? '').toLowerCase().replace(/[_-]/g, '')
-    steps.push({ text: line, status: status === 'completed' || status === 'done' ? 'done' : status === 'inprogress' || status === 'doing' ? 'doing' : 'todo' })
-  }
-  return steps.length ? { type: 'plan', id: planItemId(turnId), turnId, steps } : null
 }

@@ -1,6 +1,9 @@
+import type { BrowserAppearance } from './browser-appearance.ts'
 // The vocabulary every process shares: the app-owned transcript, the providers that can answer a
 // turn, and the wire protocol between the renderer and the agent host.
 
+import type { ToolScope, ToolSettings, ToolState } from './tool-settings.ts'
+import type { Presentation } from './presentation.ts'
 import type { Orchestration } from './orchestrator.ts'
 import type { FillChipAction, FillChipState } from './fill.ts'
 import type { LibraryEntry, LibraryFilters, LibraryPreview, LibraryView } from './library.ts'
@@ -83,10 +86,15 @@ export type Item =
        * was left out, since a step's output shows only when opened (`item.output` fetches it).
        */
       outputLength?: number
+      /** Image paths retained when a history page omits the tool's output. */
+      screenshots?: string[]
+      /** When the host first saw the call running, and when it first saw it finish; kept for timing. */
+      startedAt?: number
+      endedAt?: number
     }
   | { type: 'notice'; id: string; turnId: string; text: string; tone: 'info' | 'error' }
   /**
-   * A question the model asked with `ask_user`. It never holds the turn up: the model carries on
+   * A question card in the transcript. It never held the turn up: the model carried on
    * and the answer, if one comes, is the chat's next message. `recommended` indexes the option
    * the model would take itself.
    */
@@ -105,6 +113,7 @@ export type Item =
    * todos). One per turn, id `<turnId>:plan`, replaced whole each time the model updates it; it
    * is shown beside the chat, not in the transcript's flow.
    */
+  | { type: 'presentation'; id: string; turnId: string; view: Presentation }
   | { type: 'plan'; id: string; turnId: string; steps: PlanStep[] }
   /**
    * A picture a model made (Codex's image generation), shown in the reply where it was made.
@@ -127,6 +136,32 @@ export type Item =
        * and drops this before the item is saved or sent anywhere.
        */
       source?: GeneratedImageSource
+    }
+  /**
+   * A worker an orchestrating turn handed an assignment to (Orchestrate mode, src/host/delegate.ts).
+   * Its own turn runs in a hidden chat, `chatId`, which the card opens. `reason` says why the
+   * orchestrator chose a model outside the preferred workers; null when it kept to them.
+   */
+  | {
+      type: 'worker'
+      id: string
+      turnId: string
+      chatId: string
+      provider: ProviderId
+      model: string
+      modelLabel: string
+      brief: string
+      reason: string | null
+      status: 'running' | 'done' | 'failed' | 'stopped'
+      error: string | null
+      /** The files its turn edited, as its tool calls named them. */
+      edited: string[]
+      /** Whether the orchestrator kept, redid or ignored the worker's report; null until delegate review. */
+      outcome: 'kept' | 'redone' | 'unused' | null
+      /** Why the orchestrator chose that outcome, when it said. */
+      outcomeNote: string | null
+      startedAt: number
+      endedAt: number | null
     }
 
 /** Where a provider put a picture it made; the hub reads the file first and the bytes if that fails. */
@@ -213,7 +248,31 @@ export type Chat = {
   lastProvider: ProviderId | null
   createdAt: number
   updatedAt: number
+  /** The chat whose orchestrating turn started this one as a worker; such a chat stays out of the history. */
+  parentId?: string | null
 }
+
+/** What the history's preview shows of a chat beyond its row, read when the chat is highlighted there. */
+export type ChatSummary = {
+  turns: number
+  /** The model the newest turn ran on, as its provider reported it; null when it did not say. */
+  lastModel: string | null
+  /** The newest answer's text, cut short; null before the first one. */
+  lastReply: string | null
+}
+
+/** A matching transcript passage shown by chat history search. */
+export type TranscriptSearchMatch = {
+  chatId: string
+  chatTitle: string
+  turnId: string
+  role: 'user' | 'assistant' | 'tool'
+  timestamp: number
+  snippet: string
+}
+
+/** How long a chat deleted from the history can be brought back before it is removed for good. */
+export const CHAT_UNDO_MS = 6_000
 
 /** A message waiting for the chat's turn in flight to end, to be sent as the next one. Kept in memory only. */
 /** `taking`: sent into the running turn, and its model has not read it yet. */
@@ -229,7 +288,9 @@ export type OlderTurns = { turns: Turn[]; items: Item[]; hasOlder: boolean }
 /** How many turns a chat opens with, and how many more each scroll to the top brings. */
 export const TURN_PAGE = 20
 
-export type UsageWindow = { label: string; percent: number; resetsAt: number | null }
+/** One limit. `scope` names the model group it applies to (Opus, Auto, Gemini); without it the limit
+    is account-wide. A full scoped limit leaves the provider usable through its other groups. */
+export type UsageWindow = { label: string; percent: number; resetsAt: number | null; scope?: string }
 
 /** A provider account's subscription usage, normalized to rolling windows. */
 export type UsageSnapshot = {
@@ -243,8 +304,16 @@ export type UsageSnapshot = {
   updatedAt: number
 }
 
-/** One model a provider offers this account. `id` is whatever that provider takes back. */
-export type ModelInfo = { id: string; label: string; description: string; isDefault: boolean }
+/** One effort level a model offers, as the provider names it (`low` … `max`, Codex's `ultra`), with the provider's own words for it when it gives any. */
+export type EffortOption = { id: string; description: string }
+
+/**
+ * One model a provider offers this account. `id` is whatever that provider takes back. `efforts`
+ * are the levels the provider reports for it, lowest first, absent when it reports none (Cursor and
+ * Antigravity put effort in the model id instead); `defaultEffort` is the level it runs at when
+ * none is sent, when the provider says.
+ */
+export type ModelInfo = { id: string; label: string; description: string; isDefault: boolean; efforts?: EffortOption[]; defaultEffort?: string | null }
 
 export type HostEvent =
   | { type: 'orchestrator'; run: Orchestration }
@@ -260,7 +329,24 @@ export type HostEvent =
   | { type: 'library' }
 
 /** Request name → [params, result]. */
+/** Remote intake is owned by the host; the UI only configures it and displays status. */
+export type PhoneConfig = { phone: string; voiceUrl: string; chatId: string; provider: ProviderId; model: string | null; orchestrate?: boolean }
+export type PhoneStatus = {
+  enabled: boolean; config: PhoneConfig | null; chatId: string | null
+  pending: number; checkedAt: number | null; error: string | null
+}
+
+/** The two billing options a provider can offer: its own sign-in, or an API key saved in Rocket. */
+export type AccessMode = 'subscription' | 'api'
+/** Providers that have a saved API key option. */
+export type ApiKeyProviderId = 'claude' | 'codex'
+export type ProviderAccessStatus = { mode: AccessMode; keySaved: boolean }
+
 export type HostApi = {
+  'phone.status': [Record<string, never>, PhoneStatus]
+  'phone.enable': [PhoneConfig, PhoneStatus]
+  'phone.selection': [{ chatId: string; provider: ProviderId; model: string | null; orchestrate: boolean }, PhoneStatus]
+  'phone.disable': [Record<string, never>, PhoneStatus]
   'attachment.import': [{ name: string; bytes: Uint8Array; thumbnail: Uint8Array }, ImageAttachment]
   /** A PDF or text file; the host decides which from the bytes and refuses anything else. */
   'attachment.importFile': [{ name: string; bytes: Uint8Array }, FileAttachment]
@@ -278,14 +364,26 @@ export type HostApi = {
   'chat.older': [{ chatId: string; before: string }, OlderTurns]
   /** A tool call's output, left out of the page that brought the call (`outputLength`). */
   'item.output': [{ chatId: string; itemId: string }, string]
+  /** An image a tool call looked at or saved (shared/screenshots.ts; `index` into its list, default the first), as a data URL, or null when it has none or it is gone. */
+  'item.image': [{ chatId: string; itemId: string; index?: number }, { path: string; src: string } | null]
   'chat.setCwd': [{ chatId: string; cwd: string }, Chat]
-  'chat.delete': [{ chatId: string }, null]
+  'chat.rename': [{ chatId: string; title: string }, Chat]
+  /**
+   * With `undoable` the chat leaves the list and its turn stops at once, and it is removed for good
+   * a little after CHAT_UNDO_MS unless `chat.restore` brings it back first.
+   */
+  'chat.delete': [{ chatId: string; undoable?: boolean }, null]
+  'chat.restore': [{ chatId: string }, Chat]
+  'chat.summary': [{ chatId: string }, ChatSummary]
+  /** Search saved transcript text for the chat history palette. */
+  'chat.search': [{ query: string; cwd?: string; limit?: number }, TranscriptSearchMatch[]]
   /** `model` is one of the provider's `models.list` ids, or null for the provider's default. */
   /**
    * Sent at once when the chat is idle. While a turn runs, it joins that turn when its provider
    * is the one answering and can take it, and otherwise waits for the turn to end.
    */
-  'chat.send': [{ chatId: string; provider: ProviderId; model: string | null; text: string; attachmentIds?: string[] }, null]
+  /** `orchestrate`: the picked model orchestrates this message, handing work to cheaper workers (`delegate`). `effort`: one of the model's `efforts`, or null for Rocket's automatic level. */
+  'chat.send': [{ chatId: string; provider: ProviderId; model: string | null; text: string; attachmentIds?: string[]; orchestrate?: boolean; effort?: string | null }, null]
   /**
    * Stop the turn in flight. Waiting messages are withdrawn with their images, for the
    * composer to take back; with `sendQueued` they stay and go out as soon as the turn has stopped.
@@ -298,7 +396,7 @@ export type HostApi = {
   /** Put the turn's files back as they were before it; the reversal is committed like a turn. Returns the turn as it now stands. */
   'turn.undo': [{ chatId: string; turnId: string }, Turn]
   /** Answer a question a model asked; the answer is sent as the chat's next message to `provider`. */
-  'question.answer': [{ chatId: string; itemId: string; answer: string; provider: ProviderId; model: string | null }, null]
+  'question.answer': [{ chatId: string; itemId: string; answer: string; provider: ProviderId; model: string | null; effort?: string | null }, null]
   /** Warm the provider up for the message being typed. A null `chatId` is the next new chat, in `cwd`. */
   'chat.prepare': [{ chatId: string | null; cwd: string; provider: ProviderId; model: string | null }, null]
   'usage.read': [{ provider: ProviderId; force?: boolean }, UsageSnapshot]
@@ -337,15 +435,60 @@ export type HostApi = {
       lifecycle: string
       at: number
     }>
-    registeredTools?: Array<{ name: string; descriptionBytes: number; version: number }>
+    registeredTools?: Array<{ name: string; descriptionBytes: number; definitionBytes: number; version: number }>
     retryCandidates?: Array<{ callId: string; tool: string; at: number }>
+    digest?: {
+      periodSince: number
+      periodLabel: string
+      totalCalls: number
+      registeredToolCount: number
+      registeredSchemaKiB: number
+      unusedTools: string[]
+      lowUseTools: string[]
+      tools: Array<{
+        name: string
+        calls: number
+        successes: number
+        failures: number
+        interrupted: number
+        running: number
+        failRate: number | null
+        descriptionBytes: number
+        descriptionKiB: number
+        lastCallAt: number | null
+        output?: ToolOutputTotals
+        operations: Array<{ operation: string; count: number }>
+      }>
+      failures: Array<{ tool: string; code: string; message: string; count: number; examples: string[]; recovery?: ToolRecoveryTotals }>
+    }
   }]
+  /** Which tools each provider is offered, and a change to one scope's choices (shared/tool-settings.ts). */
+  'toolSettings.get': [Record<string, never>, ToolSettings]
+  'toolSettings.set': [{ scope: ToolScope; changes: Record<string, ToolState | null> }, ToolSettings]
+  /** Whether Rocket has an Anthropic API key, without ever returning the key to the renderer. */
+  'claudeKey.status': [Record<string, never>, { configured: boolean }]
+  /** Return the key only after the user explicitly asks to reveal it. */
+  'claudeKey.reveal': [Record<string, never>, { apiKey: string }]
+  'claudeKey.set': [{ apiKey: string }, { configured: boolean }]
+  'claudeKey.remove': [Record<string, never>, { configured: boolean }]
+  /** Whether Rocket has an OpenAI API key, without ever returning the key to the renderer. */
+  'openaiKey.status': [Record<string, never>, { configured: boolean }]
+  /** Return the key only after the user explicitly asks to reveal it. */
+  'openaiKey.reveal': [Record<string, never>, { apiKey: string }]
+  'openaiKey.set': [{ apiKey: string }, { configured: boolean }]
+  'openaiKey.remove': [Record<string, never>, { configured: boolean }]
+  /** Billing mode in effect for each provider with an API-key option, and whether its key is saved. The key never leaves the host. */
+  'providerAccess.status': [Record<string, never>, Record<ApiKeyProviderId, ProviderAccessStatus>]
+  /** Switch a provider between its subscription sign-in and its saved API key; keeps the key saved either way. */
+  'providerAccess.set': [{ provider: ApiKeyProviderId; mode: AccessMode }, Record<ApiKeyProviderId, ProviderAccessStatus>]
+  'toolLedger.reset': [Record<string, never>, { resetAt: number; path: string | null }]
+  'toolLedger.reportMarkdown': [Record<string, never>, string]
   'toolLedger.callDetail': [{ callId: string }, {
     path?: string
     calls?: Array<Record<string, unknown>>
     matching?: number
   }]
-  /** Every file on the library's shelf, newest first (docs/library-plan.md). */
+  /** Every file on the library's shelf, newest first (see the Library section in README.md). */
   'library.list': [Record<string, never>, LibraryEntry[]]
   /** A card's picture or opening text. */
   'library.preview': [{ id: string }, LibraryPreview]
@@ -353,6 +496,8 @@ export type HostApi = {
   'library.view': [{ id: string }, LibraryView]
   /** A file a chat opened (a link, `npm run open`) joins the shelf. */
   'library.add': [{ path: string; chatId: string | null }, LibraryEntry | null]
+  /** Drop a file from the shelf; does not delete it on disk or from chat history. */
+  'library.remove': [{ id: string }, null]
   'toolLedger.setReview': [{
     callId: string
     lifecycle?: 'diagnosed' | 'regression_added' | 'fixed' | 'verified'
@@ -371,6 +516,14 @@ export type HostApi = {
       proposedFix: string | null
     }
   }]
+}
+
+/** Measurements of Rocket MCP results, before transcript clipping; not billed tokens. */
+export type ToolOutputTotals = {
+  measuredCalls: number; textBytes: number; imageCount: number; maxTextBytes: number; durationMs: number
+}
+export type ToolRecoveryTotals = {
+  linkedSuccess: number; sameInputSuccess: number; repeatedFailure: number; unknown: number
 }
 
 export type HostMethod = keyof HostApi
@@ -395,21 +548,21 @@ export type BrowserTab = {
   canGoBack: boolean
   canGoForward: boolean
   pinned: boolean
-  audible: boolean
-  muted: boolean
   /** Opened by a model for its own work. */
   agent: boolean
   /** Hands-free reading in this tab, or null when it is not reading (src/main/reading-scroll.ts). */
   reading: BrowserReading | null
   /** Rocket is filling a field in this tab (src/main/page-fill.ts). */
   filling?: boolean
+  /** The other tab shown beside this one in split view, or null. */
+  splitId: string | null
 }
 
 /** A tab's hands-free reading: how far down the page it is, and how long the rest takes at the current speed. */
 export type BrowserReading = { state: 'running' | 'paused' | 'end'; progress: number; secondsLeft: number }
 
 /** Tabs in strip order: pinned ones first. `readingSpeed` is the one speed every tab reads at. */
-export type BrowserState = { tabs: BrowserTab[]; activeId: string | null; readingSpeed: number }
+export type BrowserState = { appearance?: Pick<BrowserAppearance, 'accent' | 'theme'>; tabs: BrowserTab[]; activeId: string | null; readingSpeed: number; browserZoom: number }
 
 /** One browser tab, as a model is told about it. `id` is short (t3) and lasts until the app quits. */
 /** A file a model's browsing saved, in main's record of it. */
@@ -436,6 +589,8 @@ export type AgentTab = {
   loading: boolean
   /** Opened by a model for its own work, not by the user. */
   agent: boolean
+  /** A JavaScript alert/confirm/prompt blocking the page, if one is open. */
+  dialog: string | null
 }
 
 /**
@@ -444,6 +599,30 @@ export type AgentTab = {
  * is unknown, and such callers share one.
  */
 type OnTab = { chat: string | null; tab: string | null }
+/**
+ * Ops that reach into a page can name a frame: an id from `frames` (f12), the frame's name, or a
+ * piece of its URL. Without one they work in the top document.
+ */
+type InFrame = { frame?: string | null }
+/** A place for the pointer: an element (ref, text=, CSS) or viewport CSS pixels. */
+export type PointerSpot = { target: string | null; x: number | null; y: number | null }
+export type MouseButton = 'left' | 'right' | 'middle'
+/**
+ * What a route does with a request it catches: abort it, answer it (status, headers, body), or
+ * send it on changed (url, method, requestHeaders merged over the original, postData).
+ */
+export type RouteAction = {
+  abort?: boolean
+  status?: number
+  headers?: Record<string, string>
+  body?: string
+  /** `body` is base64, for binary answers. */
+  base64?: boolean
+  url?: string
+  method?: string
+  requestHeaders?: Record<string, string>
+  postData?: string
+}
 export type ReadFocus = 'all' | 'text' | 'elements' | 'network' | 'a11y'
 /** After document-ready, optional bounded wait for SPAs (tab.goto second argument). */
 export type GotoUntil = 'none' | 'title' | 'hash' | 'request'
@@ -451,29 +630,77 @@ export type GotoUntil = 'none' | 'title' | 'hash' | 'request'
 /** What the agent host's tools can ask of the browser. Main does the work and answers once. */
 export type BrowserAgentOp =
   | { op: 'tabs' }
-  | { op: 'open'; chat: string | null; url: string | null }
+  /** `background` opens it out of sight, not as the chat's own tab: for reads side by side. */
+  | { op: 'open'; chat: string | null; url: string | null; background?: boolean | null }
   /** A request with the browser's cookies but no page: no CORS, no rendering. */
   | { op: 'fetch'; url: string; method: string | null; headers: Record<string, string> | null; body: string | null }
   | (OnTab & { op: 'info' })
   | (OnTab & { op: 'close' })
   | (OnTab & { op: 'goto'; url: string; until?: GotoUntil | null; untilValue?: string | null; settleTimeout?: number | null })
-  /** The page as text a model can read. With a `url`, the tab goes there first. */
-  | (OnTab & { op: 'read'; url: string | null; focus: ReadFocus; selector: string | null; max: number | null; query?: string | null; attachJson?: boolean | null })
+  /** Text, or a BROWSER_VERIFICATION_REQUIRED notice preserving the tab. With a `url`, navigate first. */
+  | (OnTab & InFrame & { op: 'read'; url: string | null; focus: ReadFocus; selector: string | null; max: number | null; query?: string | null; attachJson?: boolean | null; answerDialog?: boolean | null })
   | (OnTab & { op: 'mark' })
   | (OnTab & { op: 'delta' })
   | (OnTab & { op: 'waitSpa'; timeout: number })
   | (OnTab & { op: 'follow'; href: string; until?: GotoUntil | null; untilValue?: string | null; settleTimeout?: number | null })
   /** JavaScript in the page's own world; the result must survive JSON. */
-  | (OnTab & { op: 'eval'; expression: string })
-  | (OnTab & { op: 'click'; target: string })
-  | (OnTab & { op: 'fill'; target: string; value: string })
-  | (OnTab & { op: 'press'; key: string })
+  | (OnTab & InFrame & { op: 'eval'; expression: string; background?: boolean })
+  | (OnTab & InFrame & { op: 'click'; target: string })
+  /**
+   * Real mouse input. `click` (with button, clickCount, modifiers), `move` (hover), `down`, `up`,
+   * `wheel` (deltaX/deltaY, at the spot or the viewport's middle) and `drag` from the spot to `to`
+   * in `steps` moves. A spot with a target is that element's middle, scrolled into view.
+   */
+  | (OnTab & InFrame & PointerSpot & {
+    op: 'pointer'; action: 'click' | 'move' | 'down' | 'up' | 'wheel' | 'drag'
+    to: PointerSpot | null; button: MouseButton | null; clickCount: number | null; modifiers: string | null
+    deltaX: number | null; deltaY: number | null; steps: number | null
+  })
+  | (OnTab & InFrame & { op: 'fill'; target: string; value: string })
+  /** A key or combo (Control+Shift+K); `down` and `up` hold and release it. */
+  | (OnTab & { op: 'press'; key: string; action?: 'press' | 'down' | 'up' | null })
   | (OnTab & { op: 'type'; text: string })
   /** Until `target` is visible or `expression` is truthy. */
-  | (OnTab & { op: 'wait'; target: string | null; expression: string | null; timeout: number })
+  | (OnTab & InFrame & { op: 'wait'; target: string | null; expression: string | null; timeout: number })
   | (OnTab & { op: 'requests'; match: string | null })
   | (OnTab & { op: 'body'; request: string })
-  | (OnTab & { op: 'screenshot'; som?: boolean | null; somMax?: number | null })
+  /** One logged request in full: headers both ways (raw where Chromium has them), post data, timing. */
+  | (OnTab & { op: 'request'; request: string })
+  /**
+   * The default is the visible viewport as a JPEG no wider than 1280. `fullPage`, `element` (a
+   * target), `clip` (viewport CSS pixels), `png` and `full` (no downscale) render through the
+   * protocol instead. The answer gives `scale` and `origin` to map image pixels to viewport ones.
+   */
+  | (OnTab & {
+    op: 'screenshot'; som?: boolean | null; somMax?: number | null
+    fullPage?: boolean | null; element?: string | null; clip?: Bounds | null; png?: boolean | null; full?: boolean | null
+  })
+  /** Any DevTools protocol command on the tab; `session` is a child target's (from Target.attachedToTarget). */
+  | (OnTab & { op: 'cdp'; method: string; params: Record<string, unknown> | null; session: string | null })
+  /**
+   * The protocol events this tab has buffered. `listen` adds method names or prefixes to keep
+   * (`Network.`, `Runtime.consoleAPICalled`); `match` filters what is returned; `clear` empties it.
+   */
+  | (OnTab & { op: 'cdpEvents'; listen: string[] | null; match: string | null; clear: boolean })
+  /** The page's frames (iframes, at any depth, cross-origin too), with ids for `frame`. */
+  | (OnTab & { op: 'frames' })
+  /** Put files in a file input, or in the chooser that clicking `target` opens. */
+  | (OnTab & InFrame & { op: 'upload'; target: string; files: string[] })
+  /** Console messages and uncaught errors from every frame, from `since` (a seq) on. */
+  | (OnTab & { op: 'console'; since: number | null; clear: boolean })
+  /** The dialogs the page raised; `accept` (and `promptText`) sets how the next ones are answered. */
+  | (OnTab & { op: 'dialogs'; accept: boolean | null; promptText: string | null })
+  /** Catch requests whose URL matches `pattern` (glob, * and ?); a null action removes the route. */
+  | (OnTab & { op: 'route'; pattern: string | null; action: RouteAction | null })
+  /** WebSocket frames sent and received since the tab was first touched. */
+  | (OnTab & { op: 'websockets'; clear: boolean })
+  | (OnTab & { op: 'history'; action: 'back' | 'forward' | 'reload' })
+  /** Show the tab in the browser view. */
+  | (OnTab & { op: 'activate' })
+  /** The page printed to PDF, as base64; the host saves it. */
+  | (OnTab & { op: 'pdf'; landscape: boolean | null })
+  /** The browser session's cookies, httpOnly ones too: read (filtered), set one, or remove one. */
+  | { op: 'cookies'; action: 'get' | 'set' | 'remove'; filter: Record<string, unknown> | null; cookie: Record<string, unknown> | null }
   | (OnTab & { op: 'har'; sinceSeq: number | null; saveTo: string | null })
   /**
    * Save a file without a dialog: `url` (absolute, or relative to the tab's page) or what clicking
@@ -483,6 +710,8 @@ export type BrowserAgentOp =
   | (OnTab & { op: 'download'; url: string | null; target: string | null; saveTo: string | null; timeout: number })
   /** The chat's downloads that started at or after `since` (ms since the epoch). */
   | { op: 'downloads'; chat: string | null; since: number }
+  /** A model turn began; used so browser activity can yield to the user before its first page action. */
+  | { op: 'engage'; chat: string }
   /** The chat's turn is over: the tabs it worked in go back to being ordinary background tabs. */
   | { op: 'rest'; chat: string }
   /** The chat is gone: its own tab is closed. */
@@ -495,11 +724,14 @@ export type UiMapOp =
   | { op: 'uiMap'; call: 'go'; place: string; params: Record<string, unknown> }
   | { op: 'uiMap'; call: 'act'; action: string; params: Record<string, unknown> }
 /** Where the shell is, in the app map's words. `place` is the most specific place on screen. */
+/** What the tool-usage panel reads: the host's ledger digest, as the panel and `toolLedger.loadPanel` share it. */
+export type ToolUsagePanel = HostApi['toolLedger.loadPanel'][1]
+
 export type UiWhere = {
   place: string
-  panes: Array<{ index: number; chatId: string | null; title: string; provider: ProviderId; focused: boolean; running: boolean; planOpen: boolean }>
+  panes: Array<{ index: number; chatId: string | null; title: string; provider: ProviderId; focused: boolean; running: boolean; orchestrate: boolean; effort: string | null; column: 'main' | 'east' }>
   focused: number
-  side: 'chat' | 'browser' | 'artifact' | 'library'
+  side: 'chat' | 'browser' | 'artifact' | 'library' | 'tools'
   artifact: { kind: string; path: string | null } | null
   /** The library panel: its filters, view and how many files they show; null while it is closed. */
   library: { filters: LibraryFilters; view: 'grid' | 'list'; shown: number; total: number } | null
@@ -548,10 +780,14 @@ export const SUGGEST_PADDING = 5
 
 /** Everything the UI can ask of the browser. Commands without an id act on the active tab. */
 export type BrowserCommand =
+  | { type: 'home' }
+  | { type: 'customize' }
   /** Where the page goes, in window coordinates; null hides the browser. */
   | { type: 'setBounds'; bounds: Bounds | null }
   /** Ask for the current state, on mount. */
   | { type: 'sync' }
+  /** A user took control of the browser; stop automatic agent tab switching for this turn. */
+  | { type: 'userControl' }
   /** Whether keyboard focus is in the browser's own toolbar, so tab shortcuts apply there too. */
   | { type: 'chromeFocus'; focused: boolean }
   | { type: 'newTab'; url?: string }
@@ -559,7 +795,6 @@ export type BrowserCommand =
   | { type: 'activateTab'; id: string }
   /** `index` is the tab's new place in the strip. */
   | { type: 'moveTab'; id: string; index: number }
-  | { type: 'muteTab'; id: string; muted: boolean }
   /** Show the tab's right-click menu at the pointer. */
   | { type: 'tabMenu'; id: string }
   | { type: 'navigate'; input: string }
@@ -576,6 +811,12 @@ export type BrowserCommand =
   /** Hands-free reading in the active tab: start or stop it, or pause and carry on (`toggle`). */
   | { type: 'reading'; action: 'flip' | 'toggle' | 'stop' }
   | { type: 'readingSpeed'; speed: number }
+  /** Alt or Ctrl + wheel over the browser chrome; point is relative to the page stage. */
+  | { type: 'zoomWheel'; deltaY: number; deltaMode: number; x: number; y: number }
+  /** One animation frame from browser-page-zoom.ts; main applies page zoom and scroll anchor. */
+  | { type: 'zoomFrame'; factor: number; from: number; x: number; y: number }
+  /** The eased level reached its target; main may persist browser-tabs.json. */
+  | { type: 'zoomSettled' }
   /** From the chip of "Fill with Rocket" (src/main/page-fill.ts). */
   | { type: 'fill'; action: FillChipAction }
 
@@ -613,6 +854,8 @@ export type RocketBridge = {
   saveAttachmentAs: (name: string) => Promise<string | null>
   /** Show a stored attachment in the file manager. Main refuses paths outside the attachments folder. */
   revealAttachment: (path: string) => Promise<void>
+  /** Upload a stored image to Google and return the search results URL. Path must live in the attachments folder. */
+  searchImageOnGoogle: (path: string, mimeType: ImageAttachment['mimeType']) => Promise<string>
   openChatLink: (href: string, cwd: string) => Promise<ChatLinkTarget>
   /** Main hands over something to open as a chat link would: a second launch of the app with a path or URL. */
   onOpen: (listener: (target: { href: string; cwd: string }) => void) => () => void
@@ -620,11 +863,17 @@ export type RocketBridge = {
   browser: {
     send: (command: BrowserCommand) => void
     onState: (listener: (state: BrowserState) => void) => () => void
+    /** Main asks the shell to show the browser when an agent starts working in a page. */
+    onAgentFollow: (listener: () => void) => () => void
     onSuggestions: (listener: (list: SuggestionList) => void) => () => void
     /** The chip of "Fill with Rocket", in its own view beside the field being filled. */
     onFill: (listener: (state: FillChipState) => void) => () => void
     /** Main asks for the address field to take focus (Ctrl+L, a new tab). */
     onFocusAddress: (listener: () => void) => () => void
+    /** Ctrl/Alt + wheel on the native page; coordinates are relative to the page view. */
+    onPageWheel: (listener: (wheel: { deltaY: number; deltaMode: number; x: number; y: number }) => void) => () => void
+    /** Ctrl + 0 reset, easing to 100 % around the given point in the page view. */
+    onZoomReset: (listener: (point: { x: number; y: number }) => void) => () => void
   }
 }
 

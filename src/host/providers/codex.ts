@@ -1,17 +1,18 @@
 // Image input: turn/start accepts localImage paths (official app-server docs read
 // 2026-10-06; image turns not yet verified live against the installed CLI).
 import { codexImageContent } from './images.ts'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import type { Item, ModelInfo, ToolStatus, TurnTokens, UsageSnapshot } from '../../shared/types.ts'
 import { clipOutput, jsonPreview, messageOf, recordOf, stringOf } from '../json.ts'
 import { StdioJsonRpcClient, type JsonRpcNotification, type JsonRpcRequest } from '../stdio-json-rpc.ts'
 import { codexUsage } from '../usage-parsers.ts'
 import {
-  itemId, planItem, TOOL_SERVER, unavailableUsage,
+  itemId, TOOL_SERVER, unavailableUsage,
   type PrepareRequest, type ProviderAdapter, type RunRequest, type RunResult, type ToolEndpoint, type TurnSink
 } from './provider.ts'
+import { strongestEffort } from '../../shared/effort.ts'
 
 // Codex through `codex app-server`: one long-lived process speaking newline-delimited JSON-RPC,
 // shared by every chat (a thread carries its own cwd). Verified live against codex-cli 0.160.0
@@ -26,10 +27,8 @@ import {
 //   input}` appends the user's words to the turn in flight without a new `turn/started`, and
 //   fails when that turn is no longer the active one. (Seen live 2026-10-05) Codex takes them at
 //   its next tool boundary, seconds later, and then reports a `userMessage` item holding them.
-// - (codex-cli 0.160.0 `app-server generate-json-schema`, read 2026-10-05; not yet seen live) The
-//   model's plan is the `turn/plan/updated` notification: `{threadId, turnId, explanation, plan:
-//   [{step, status: 'pending'|'inProgress'|'completed'}]}`, the whole list each time. It becomes
-//   the turn's plan item. The `plan` thread item is something else: a proposed plan as text.
+// - `turn/plan/updated` notifications are consumed without adding transcript rows; Rocket does
+//   not show provider todo lists. The `plan` thread item is a proposed plan as text.
 // - (codex-cli 0.160.0 `app-server generate-json-schema`, read 2026-10-05; not yet seen live) A
 //   turn's tokens: `thread/tokenUsage/updated {threadId, turnId, tokenUsage: {total, last,
 //   modelContextWindow}}`, where `total` is the thread's running count and `last` the latest model
@@ -37,8 +36,22 @@ import {
 //   `inputTokens` includes the cached ones. The turn's own share is `total` less what it stood at
 //   before the turn's first call.
 // - `model/list` pages through the account's models; `turn/start` takes a `model` for that turn.
+// - (codex-cli 0.165.0, `model/list` read live and `generate-json-schema` read 2026-10-29) Each
+//   model lists `supportedReasoningEfforts` `[{reasoningEffort, description}]` (low … max, and
+//   `ultra`, "maximum reasoning with automatic task delegation", on most) and its
+//   `defaultReasoningEffort` (GPT-6.1-Sol's is low). `turn/start` takes `effort`, documented as an
+//   override "for this turn and subsequent turns", so the adapter sends one on every turn.
+// - (codex-cli 0.172.0, `model/list` and `generate-json-schema --experimental` verified 2026-12-01)
+//   `model/list` (`includeHidden: false`) returns the non-hidden picker catalog (`gpt-6-luna`
+//   default, `gpt-5.6-terra`, `gpt-5.6-luna`; `defaultReasoningEffort` is `medium`, with
+//   `low`…`max` and `ultra` on `gpt-5.6-terra`). `ModelListParams` has `cursor`, `includeHidden`,
+//   `limit`, `modelProvider`.
 // - `account/rateLimits/read` and the `account/rateLimits/updated` notification carry the
 //   subscription windows.
+// - (codex-cli 0.172.0, verified live 2026-12-02)
+//   `account/login/start {type: 'apiKey', apiKey}` configures API-key auth. Rocket isolates that
+//   app-server under its own CODEX_HOME so this login cannot replace the user's Codex sign-in.
+//   The non-hidden `model/list` catalog is available after API-key login.
 // - (codex-cli 0.160.0, config/read verified 2026-10-05) Process-local `-c
 //   plugins.<name>@openai-bundled.enabled=false` overrides inherited plugin settings.
 //   Do not quote the key inside the argument: the CLI treats those quotes as part of its name.
@@ -90,14 +103,23 @@ type ActiveTurn = {
   tokenBase?: Spent
 }
 
+/** Keep API-key Codex auth isolated from the user's normal Codex sign-in and config. */
+export function codexEnvironment(apiKey: string | null, profileDir: string): NodeJS.ProcessEnv {
+  const env = { ...process.env }
+  delete env.OPENAI_API_KEY
+  if (apiKey) env.CODEX_HOME = join(profileDir, 'openai-codex')
+  return env
+}
+
 type Spent = Pick<TurnTokens, 'input' | 'cached' | 'output'>
 
 class AppServerClient extends StdioJsonRpcClient {
-  constructor() {
+  constructor(apiKey: string | null, profileDir: string) {
     // Rocket owns the browser. Exclude ChatGPT's competing browser tools, skills and hooks
     // from this process, including resumed threads, without editing the user's Codex config.
     super({
       peer: 'Codex', executable: 'codex', cwd: homedir(),
+      env: codexEnvironment(apiKey, profileDir),
       args: [
         'app-server', '--listen', 'stdio://',
         '-c', 'plugins.unified-computer-use@openai-bundled.enabled=false',
@@ -126,6 +148,8 @@ class AppServerClient extends StdioJsonRpcClient {
 export class CodexAdapter implements ProviderAdapter {
   readonly id = 'codex' as const
   private client: AppServerClient | null = null
+  /** The last model list read, for each model's strongest automatic effort. */
+  private catalog: ModelInfo[] | null = null
   private starting: Promise<AppServerClient> | null = null
   /** chatId → the thread this process has loaded for it, and the model it runs. */
   private readonly loaded = new Map<string, { threadId: string; model: string }>()
@@ -135,11 +159,17 @@ export class CodexAdapter implements ProviderAdapter {
   private readonly preparing = new Map<string, Promise<void>>()
   private account: { email: string | null; plan: string | null } = { email: null, plan: null }
 
-  constructor(private readonly onUsage: (snapshot: UsageSnapshot) => void, private readonly tools: ToolEndpoint = null) {}
+  constructor(
+    private readonly onUsage: (snapshot: UsageSnapshot) => void,
+    private readonly tools: ToolEndpoint = null,
+    private readonly apiKey: () => string | null = () => null,
+    private readonly profileDir = homedir()
+  ) {}
 
   async run(request: RunRequest, sink: TurnSink): Promise<RunResult> {
     let client: AppServerClient
     let threadId: string
+    let effort: string | null
     try {
       await this.preparing.get(request.chatId)
       client = await this.connect()
@@ -148,6 +178,9 @@ export class CodexAdapter implements ProviderAdapter {
       threadId = opened.threadId
       sink.session(threadId)
       if (request.model || opened.model) sink.model(request.model ?? opened.model)
+      // A turn's effort stays with the thread for later turns, so send Rocket's strongest live
+      // level when the user has not chosen one; otherwise a prior low level would persist.
+      effort = request.effort ?? await this.defaultEffort(request.model ?? opened.model)
       if (request.handoff) {
         await client.request('thread/inject_items', {
           threadId,
@@ -179,6 +212,7 @@ export class CodexAdapter implements ProviderAdapter {
       client.request<{ turn?: { id?: unknown } }>('turn/start', {
         threadId,
         ...(request.model ? { model: request.model } : {}),
+        ...(effort ? { effort } : {}),
         input: codexImageContent(request.text, request.attachments)
       }).then((response) => {
         if (typeof response.turn?.id === 'string') turn.codexTurnId ??= response.turn.id
@@ -244,6 +278,7 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   async usage(): Promise<UsageSnapshot> {
+    if (this.apiKey()) return unavailableUsage('codex', 'Codex subscription usage is unavailable while an API key is active. Check your OpenAI Platform usage and billing.')
     const client = await this.connect()
     const [account, limits] = await Promise.all([
       client.request<{ account?: unknown }>('account/read', {}),
@@ -269,36 +304,81 @@ export class CodexAdapter implements ProviderAdapter {
       for (const entry of Array.isArray(response.data) ? response.data.map(recordOf) : []) {
         const id = stringOf(entry.id)
         if (!id || models.some((model) => model.id === id)) continue
+        // Each level comes with Codex's own description; the default is the one a turn without `effort` runs at.
+        const efforts = (Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts.map(recordOf) : [])
+          .map((option) => ({ id: stringOf(option.reasoningEffort), description: stringOf(option.description) }))
+          .filter((option) => option.id)
         models.push({
           id,
           label: stringOf(entry.displayName) || id,
           description: stringOf(entry.description),
-          isDefault: entry.isDefault === true
+          isDefault: entry.isDefault === true,
+          ...(efforts.length ? { efforts, defaultEffort: stringOf(entry.defaultReasoningEffort) || null } : {})
         })
       }
       cursor = stringOf(response.nextCursor) || null
       if (!cursor) break
     }
+    if (this.client === client) this.catalog = models
     return models
   }
 
+  /** Rocket's automatic effort for the selected model, or null when the live catalog has none. */
+  private async defaultEffort(model: string | null): Promise<string | null> {
+    const catalog = this.catalog ?? await this.models().catch(() => [])
+    const entry = catalog.find((each) => each.id === model) ?? (model ? undefined : catalog.find((each) => each.isDefault))
+    return strongestEffort(entry)
+  }
+
   shutdown(): void {
-    this.client?.stop()
+    const client = this.client
     this.client = null
+    this.starting = null
+    client?.stop()
+  }
+
+  /** Restart app-server after the selected authentication changes. */
+  resetAuthentication(): void {
+    if (this.active.size) throw new Error('Finish the current Codex turn before changing its credentials.')
+    this.shutdown()
+    this.loaded.clear()
+    this.catalog = null
+    this.account = { email: null, plan: null }
+    rmSync(join(this.profileDir, 'openai-codex'), { recursive: true, force: true })
   }
 
   private connect(): Promise<AppServerClient> {
+    if (this.starting) return this.starting
     if (this.client?.connected) return Promise.resolve(this.client)
-    this.starting ??= (async () => {
-      const client = new AppServerClient()
+    const apiKey = this.apiKey()
+    const client = new AppServerClient(apiKey, this.profileDir)
+    this.client = client
+    const starting = (async () => {
       client.on('notification', (notification: JsonRpcNotification) => this.onNotification(notification))
       client.on('request', (request: JsonRpcRequest) => this.onRequest(client, request))
       client.on('exit', (error: Error) => this.onExit(client, error))
-      await client.start()
-      this.client = client
+      try {
+        if (apiKey) {
+          const apiHome = join(this.profileDir, 'openai-codex')
+          mkdirSync(apiHome, { recursive: true, mode: 0o700 })
+          chmodSync(apiHome, 0o700)
+        }
+        await client.start()
+        if (apiKey) {
+          await client.request('account/login/start', { type: 'apiKey', apiKey }, 60_000)
+        }
+        if (this.client !== client) throw new Error('Codex authentication changed. Try again with the current billing mode.')
+      } catch (error) {
+        if (this.client === client) this.client = null
+        client.stop()
+        throw error
+      }
       return client
-    })().finally(() => { this.starting = null })
-    return this.starting
+    })().finally(() => {
+      if (this.starting === starting) this.starting = null
+    })
+    this.starting = starting
+    return starting
   }
 
   /** The thread to run on and its own model, or null when the stored thread can no longer be resumed. */
@@ -385,11 +465,7 @@ export class CodexAdapter implements ProviderAdapter {
         sink.tokens(read.tokens)
         break
       }
-      case 'turn/plan/updated': {
-        const plan = planItem(request.turnId, params.plan, (step) => stringOf(step.step))
-        if (plan) sink.item(plan)
-        break
-      }
+      case 'turn/plan/updated': break
       case 'error': {
         // `willRetry` errors are the app-server reconnecting on its own; only the last one matters.
         if (params.willRetry === true) break
@@ -420,7 +496,8 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   private onExit(client: AppServerClient, error: Error): void {
-    if (this.client === client) this.client = null
+    if (this.client !== client) return
+    this.client = null
     this.loaded.clear()
     for (const turn of [...this.active.values()]) turn.finish({ status: 'failed', error: error.message })
   }

@@ -21,10 +21,10 @@ keep importing, previewing and sending distinct actions.
 
 | Phase | Deliverable | Status |
 | --- | --- | --- |
-| 1 | PDF, text and code attachments | Built: cards, side-panel preview, provider delivery as text; real model turns not yet run |
+| 1 | PDF, text and code attachments | Built: cards, side-panel preview, provider delivery as text; long names in a 480 px pane checked by `tests/ui/images.spec.ts`. Real model turns not yet run (need approval) |
 | 2 | Copy to chat, Save as and Reveal stored file | Built to the approved [attachment reuse](mockups/attachment-reuse.html) mockup |
 | 3 | Browser, window, other-app, screen and region capture, with a pen | Built to the approved [screen capture](mockups/screen-capture.html) mockup |
-| 4 | Crop and annotate images | Planned |
+| 4 | Crop and annotate images | Mockup proposed ([crop and annotate](mockups/capture-annotate.html)), awaiting approval before building |
 
 The image upload baseline is implemented: paste, file selection, per-pane drop targets,
 preview, restart persistence, queue restoration and provider handoff references. Phase 1 was

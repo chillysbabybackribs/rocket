@@ -8,7 +8,7 @@ import { downloadTarget, uniquePath } from './download-path.ts'
 // checked 2026-10-06), and a model cannot answer a native dialog, so it stalled there.
 //
 // A download is a model's when its page is one a model is working in during a turn (its own tab,
-// or a tab it touched), or when `browser_download` asked for it. Those go to the user's downloads
+// or a tab it touched), or when `browser_save` asked for it. Those go to the user's downloads
 // folder, or where the model said, never over an existing file. Downloads the user starts in a
 // tab no model is using keep Chromium's usual save dialog.
 

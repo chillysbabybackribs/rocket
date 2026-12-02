@@ -1,0 +1,61 @@
+/* The approved transcript mockups, fitted to the real pane instead of scaling a whole window. */
+.expressive-task, .expressive-answer { container-type: inline-size; min-width: 0; margin: 16px 0 22px; }
+.expressive-task { border: 1px solid var(--line-strong); border-radius: 22px; padding: 20px; background: radial-gradient(ellipse at 55% 0, color-mix(in srgb, var(--l1, var(--accent)) 7%, transparent), transparent 60%), var(--panel); }
+.expressive-task-top { display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--text-3); }
+.expressive-task-top b { color: var(--text); font-weight: 550; }
+.expressive-task-top > button { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.expressive-status { padding: 2px 8px; border-radius: 20px; background: var(--hover); }
+.expressive-task.is-completed .expressive-status { color: var(--ok); }
+.expressive-task.is-failed .expressive-status { color: var(--danger); }
+.expressive-headline { margin: 20px 0 24px; font-size: clamp(22px, 4.4cqi, 32px); line-height: 1.22; letter-spacing: -0.035em; font-weight: 350; text-wrap: pretty; overflow-wrap: anywhere; color: var(--text); }
+.expressive-task-summary { margin: 12px 0 0; color: var(--text-2); }
+.expressive-phases { display: flex; gap: 3px; list-style: none; padding: 0; margin: 30px 0 20px; }
+.expressive-phases li { flex: 1; min-width: 0; color: var(--text-4); font-size: 12px; overflow-wrap: anywhere; }
+.expressive-phases li > span:not(.phase-line) { display: flex; align-items: center; gap: 4px; }
+.expressive-phases small { font-size: 10px; }
+.phase-line { display: block; height: 4px; border-radius: 4px; background: var(--line-strong); margin-bottom: 9px; }
+.expressive-phases .is-done { color: var(--text-2); }
+.expressive-phases .is-done .phase-line { background: var(--l1, var(--accent)); opacity: .6; }
+.expressive-phases .is-doing { color: var(--text); }
+.expressive-phases .is-doing .phase-line { background: linear-gradient(90deg, var(--l1, var(--accent)), var(--l2, var(--accent))); box-shadow: 0 0 7px color-mix(in srgb, var(--l1, var(--accent)) 25%, transparent); }
+.expressive-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; margin-bottom: 18px; }
+.expressive-metrics > div { padding: 12px 14px; background: var(--raised); border: 1px solid var(--line); border-radius: 16px; min-width: 0; }
+.expressive-metrics strong { display: block; font-size: 30px; font-weight: 350; line-height: 1.25; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.expressive-metrics span { display: block; color: var(--text-3); font-size: 12px; margin-top: 3px; }
+.expressive-updates { display: grid; gap: 8px; }
+.expressive-updates details { border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; background: var(--hover); }
+.expressive-updates summary { display: flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; color: var(--text-2); }
+.expressive-updates summary > span:nth-child(2) { flex: 1; }
+.expressive-updates summary > svg { flex: none; transition: transform 150ms; }
+.expressive-updates details[open] summary { color: var(--text); }
+.expressive-updates details[open] summary > svg { transform: rotate(90deg); }
+.update-number { flex: none; color: var(--text-3); font-size: 11px; }
+.expressive-updates .prose { margin: 8px 0 0 22px; color: var(--text-3); font-size: 12.5px; }
+.expressive-answer-mode { display: flex; justify-content: flex-end; font-size: 11px; color: var(--text-3); }
+.expressive-answer .expressive-headline { margin-top: 12px; }
+.expressive-intro { color: var(--text-2); line-height: 1.8; }
+.expressive-section { margin-top: 28px; }
+.expressive-section h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin: 0 0 14px; font-size: 16px; font-weight: 500; }
+.expressive-section h3 small { font-size: 11px; font-weight: 400; color: var(--text-4); }
+.expressive-entries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr)); gap: 10px; }
+.expressive-entries button { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; padding: 14px; border: 1px solid var(--line-strong); border-radius: 18px; background: var(--raised); text-align: left; overflow-wrap: anywhere; }
+.expressive-entries button[aria-pressed=true] { border-color: color-mix(in srgb, var(--l1, var(--accent)) 50%, transparent); background: color-mix(in srgb, var(--l1, var(--accent)) 9%, var(--panel)); }
+.entry-number { width: 24px; height: 24px; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: 50%; color: var(--text-3); font-size: 11px; margin-bottom: 4px; }
+[aria-pressed=true] > .entry-number { color: var(--canvas); background: var(--l2, var(--accent)); border-color: transparent; }
+.expressive-entries strong { font-weight: 500; font-size: 13px; color: var(--text); }
+.expressive-entries button > span:last-child { color: var(--text-3); font-size: 12px; }
+.expressive-detail { margin-top: 14px; border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; background: var(--hover); color: var(--text-2); }
+.expressive-section.is-timeline .expressive-entries { grid-template-columns: 1fr; }
+.expressive-section.is-timeline .expressive-entries button { display: grid; grid-template-columns: 24px 1fr; column-gap: 12px; border-radius: 12px; }
+.expressive-section.is-timeline .entry-number { grid-row: span 2; }
+.expressive-followups { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; }
+.expressive-followups button { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line-strong); border-radius: 20px; padding: 8px 12px; font-size: 12px; color: var(--text-2); text-align: left; }
+.expressive-followups small { width: 100%; color: var(--text-3); }
+.expressive-answer button:hover, .expressive-task button:hover { color: var(--text); background-color: var(--hover); }
+.expressive-answer button:focus-visible, .expressive-task button:focus-visible, .expressive-task summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@container (max-width: 380px) {
+  .expressive-phases { flex-wrap: wrap; }
+  .expressive-phases li { flex-basis: 40%; margin-bottom: 8px; }
+  .expressive-entries { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) { .expressive-updates summary > svg { transition: none; } }

@@ -40,12 +40,31 @@ export const test = base.extend<{ rocket: Rocket }>({
     const server = createServer((request, response) => {
       const path = request.url ? new URL(request.url, 'http://127.0.0.1').pathname : ''
       if (request.url === '/favicon.ico') { response.writeHead(204).end(); return }
+      // A local verification stand-in tests handoff and session continuity, never a live CAPTCHA.
+      if (path === '/verification/complete') {
+        response.writeHead(302, { 'Set-Cookie': 'rocket-verified=yes; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600', Location: '/verification' }).end()
+        return
+      }
+      if (path === '/verification') {
+        const verified = request.headers.cookie?.includes('rocket-verified=yes')
+        response.writeHead(verified ? 200 : 403, { 'Content-Type': 'text/html', ...(verified ? {} : { 'cf-mitigated': 'challenge' }) })
+        response.end(`<!doctype html><title>Local account</title><style>body{font:20px system-ui;padding:40px;background:#eef3ff;color:#17264a}button{font:inherit;padding:12px}</style>
+          <h1>${verified ? 'Account ready' : 'Continue to your account'}</h1>
+          ${verified ? '<p>Your verified session is still here.</p>' : '<p>Local verification fixture. Complete this step to continue.</p><button onclick="location.href=\'/verification/complete\'">Complete verification</button>'}`)
+        return
+      }
       // Files served as attachments, and a page that links to one, for the download checks.
       if (request.url?.startsWith('/files/')) {
         const name = request.url.slice('/files/'.length).split('?')[0]!
         response.setHeader('Content-Type', name.endsWith('.pdf') ? 'application/pdf' : 'text/plain')
         response.setHeader('Content-Disposition', `attachment; filename="${name}"`)
         response.end(name.endsWith('.pdf') ? '%PDF-1.4 Rocket download check' : 'Rocket download check\n')
+        return
+      }
+      // A picture texted to the Voice fixture, at the path the signed-in Voice page serves it from.
+      if (path.startsWith('/u/0/a/i/')) {
+        response.setHeader('Content-Type', 'image/png')
+        response.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
         return
       }
       if (request.url === '/downloads') {
@@ -68,6 +87,32 @@ export const test = base.extend<{ rocket: Rocket }>({
           return
         }
         response.end(JSON.stringify(row))
+        return
+      }
+      // Low-level browser tools: canvas, hover, HTML5 drag, uploads, dialogs, console, a fetch to
+      // route, and frames two deep (a same-origin page holding an opaque-origin data: frame).
+      if (path === '/lab') {
+        response.setHeader('Content-Type', 'text/html')
+        response.end(`<!doctype html><title>Lab</title><style>body{font:16px system-ui;margin:20px}#zone,#card-a{display:inline-block;padding:20px;margin:10px;border:1px solid #888}</style>
+          <h1>Lab</h1>
+          <canvas width="200" height="100" style="border:1px solid #000" onclick="const r=this.getBoundingClientRect();document.getElementById('canvas-hit').textContent=Math.round(event.clientX-r.left)+','+Math.round(event.clientY-r.top)"></canvas><p id="canvas-hit">none</p>
+          <div id="menu-trigger" onmouseenter="document.getElementById('menu').hidden=false">Menu</div><div id="menu" hidden>Menu item</div>
+          <div id="card-a" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','A')">Card A</div>
+          <div id="zone" ondragover="event.preventDefault()" ondrop="event.preventDefault();this.textContent='Dropped '+event.dataTransfer.getData('text/plain')">Drop here</div>
+          <input type="file" id="file" onchange="document.getElementById('file-out').textContent=this.files[0].name"><p id="file-out">no file</p>
+          <button onclick="document.getElementById('avatar').click()">Choose avatar</button><input type="file" id="avatar" hidden onchange="document.getElementById('avatar-out').textContent=this.files[0].name"><p id="avatar-out">no avatar</p>
+          <button onclick="document.getElementById('del').textContent=confirm('Delete it?')?'deleted':'kept'">Delete</button><p id="del">untouched</p>
+          <button onclick="console.log('lab says hi');setTimeout(()=>{throw new Error('lab broke')})">Log</button>
+          <button onclick="fetch('/spa/api/records/alpha',{headers:{'X-Lab':'1'}}).then(r=>r.json()).then(j=>document.getElementById('record').textContent=j.name)">Load record</button><p id="record">no record</p>
+          <iframe name="form" src="/lab/frame" style="display:block;width:420px;height:220px;margin-top:40px"></iframe>
+          <div style="height:2000px"></div><p>Bottom of the lab</p>`)
+        return
+      }
+      if (path === '/lab/frame') {
+        const pay = encodeURIComponent('<!doctype html><input id="card"><button onclick="document.getElementById(\'o\').textContent=\'Paid \'+document.getElementById(\'card\').value">Pay</button><p id="o">Unpaid</p>')
+        response.setHeader('Content-Type', 'text/html')
+        response.end(`<!doctype html><title>Form frame</title><input id="q" aria-label="Query"><button onclick="document.getElementById('out').textContent='Got '+document.getElementById('q').value">Go</button><p id="out">nothing</p>
+          <iframe name="pay" src="data:text/html,${pay}" style="width:300px;height:90px"></iframe>`)
         return
       }
       // A long read, for hands-free reading.
@@ -234,17 +279,37 @@ export const test = base.extend<{ rocket: Rocket }>({
 
 export { expect }
 
-export type SectionName = 'Library' | 'Browser'
+export type SectionName = 'Tools' | 'Library' | 'Browser'
 
-/** Chat history beside the composer (top right above the message box). */
-export function chatHistory(page: Page): Locator {
-  return page.getByRole('button', { name: 'Chats', exact: true })
+/** Chat history in the composer's + menu. */
+export function chatHistoryItem(page: Page, pane = 0): Locator {
+  return page.locator('.pane').nth(pane).getByRole('menuitem', { name: 'Chat history' })
 }
 
-/** Library or Browser beside the subscription usage tab in the title strip. */
+/** Open the chat history from one pane; it is a dialog in the window-wide modal overlay. */
+export async function openHistory(page: Page, pane = 0): Promise<Locator> {
+  await (await openAddMenu(page, pane)).getByRole('menuitem', { name: 'Chat history' }).click()
+  const dialog = (await overlay(page, 'modal')).getByRole('dialog', { name: 'Chat history' })
+  await expect(dialog).toBeVisible()
+  return dialog
+}
+
+/** The composer's + menu in one pane, open. Its items are menuitems on the menu overlay. */
+export async function openAddMenu(page: Page, pane = 0): Promise<Page> {
+  await page.locator('.pane').nth(pane).getByRole('button', { name: 'Add', exact: true }).click()
+  return overlay(page, 'menu')
+}
+
+/** Adds a chat beside one pane, the way the user does: its composer's + menu. */
+export async function addPaneBeside(page: Page, pane = 0): Promise<void> {
+  await (await openAddMenu(page, pane)).getByRole('menuitem', { name: 'Add a chat beside this one' }).click()
+}
+
+/** Tools, Library (shown as Files) or Browser: the side panel's places switch, leading the panel's
+    tab line while it is open and beside the window controls while it is closed. */
 export async function section(page: Page, name: SectionName): Promise<Locator> {
   const id = name.toLowerCase()
-  return page.locator(`.titlebar [data-section="${id}"]`)
+  return page.locator(`.place-switch [data-section="${id}"]`)
 }
 
 /** The shell's same-origin React portals live in these native documents. */

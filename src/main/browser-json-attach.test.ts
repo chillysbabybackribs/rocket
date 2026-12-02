@@ -17,3 +17,11 @@ test('formatAttachedJson wraps with request id', () => {
   assert.match(formatAttachedJson('r9', '{"ok":true}'), /r9/)
   assert.match(formatAttachedJson('r9', '{"ok":true}'), /```json/)
 })
+
+test('formatAttachedJson emits transcript text for YouTube caption JSON', () => {
+  const body = JSON.stringify({ wireMagic: 'pb3', events: [{ segs: [{ utf8: 'Hello' }] }] })
+  const out = formatAttachedJson('r50', body)
+  assert.match(out, /## Transcript/)
+  assert.match(out, /Hello/)
+  assert.doesNotMatch(out, /```json/)
+})

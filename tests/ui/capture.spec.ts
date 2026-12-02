@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { overlay, test, expect, section } from './app'
+import { overlay, test, expect, section, openAddMenu } from './app'
 
 // The composer's camera: capture, draw, add to the draft, send. Real captures through main
 // (capturePage, desktopCapturer and the region window) on the check's private display.
@@ -27,8 +27,7 @@ test('captures of the browser page, a window and a region reach the draft with t
   }
 
   // Browser page: draw, erase, clear, draw again, rename, add.
-  await page.getByRole('button', { name: 'Capture', exact: true }).click()
-  await (await overlay(page, 'menu')).getByRole('menuitem', { name: /Browser page/ }).click()
+  await (await openAddMenu(page)).getByRole('menuitem', { name: /Browser page/ }).click()
   await expect(review).toBeVisible()
   await expect(review.getByText(/^http:\/\/127\.0\.0\.1:\d+\/one$/)).toBeVisible()
   await scribble()
@@ -51,8 +50,7 @@ test('captures of the browser page, a window and a region reach the draft with t
   await expect((await overlay(page, 'notice')).locator('.attachment-notice')).toContainText('Nothing was sent')
 
   // Another app's window: the picker lists what desktopCapturer finds; cancelling a review changes nothing.
-  await page.getByRole('button', { name: 'Capture', exact: true }).click()
-  await (await overlay(page, 'menu')).getByRole('menuitem', { name: /Another app/ }).click()
+  await (await openAddMenu(page)).getByRole('menuitem', { name: /Another app/ }).click()
   const picker = modal.getByRole('dialog', { name: 'Capture a window or screen' })
   await expect(picker).toBeVisible()
   await expect(picker.getByText('Looking for windows…')).toHaveCount(0)
@@ -68,9 +66,9 @@ test('captures of the browser page, a window and a region reach the draft with t
   await expect(page.locator('.is-draft .image-attachment')).toHaveCount(1)
 
   // A region: Rocket steps aside, a window over the frozen screen takes the drag.
-  await page.getByRole('button', { name: 'Capture', exact: true }).click()
+  const addMenu = await openAddMenu(page)
   const regionWindow = app.waitForEvent('window')
-  await (await overlay(page, 'menu')).getByRole('menuitem', { name: /Select a region/ }).click()
+  await addMenu.getByRole('menuitem', { name: /Select a region/ }).click()
   const region = await regionWindow
   await region.waitForLoadState()
   await region.mouse.move(100, 100)

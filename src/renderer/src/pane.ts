@@ -3,7 +3,7 @@ import { chatIdOf, useApp, viewOf, type ChatView } from './store.ts'
 
 // Which pane a component is in. Everything inside a pane (tabs, transcript, composer) reads its
 // chat through this rather than through a global, so four panes are four chats and not one
-// drawn four times. The rail stands outside every pane and acts on the focused one.
+// drawn four times. The band's places stand outside every pane and act on the focused one.
 
 export const PaneContext = createContext(0)
 

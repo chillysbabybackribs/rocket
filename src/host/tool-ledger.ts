@@ -1,13 +1,14 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Tool, ToolContext, ToolObserver, ObservedResult } from './tools/registry.ts'
 import { recordOf, stringOf } from './json.ts'
+import type { ToolOutputTotals, ToolRecoveryTotals } from '../shared/types.ts'
 
 // A separate profile database holds evidence, never prompt memory. Start/finish events are
 // immutable; an unfinished call from another host instance is interrupted, not a guessed error.
-const RETENTION_MS = 30 * 86_400_000
+export const RETENTION_MS = 30 * 86_400_000
 const MAX_CALLS = 10_000
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 function canonical(value: unknown): unknown {
@@ -59,9 +60,9 @@ export type ReviewQueueQuery = { since?: number; until?: number; lifecycle?: Rev
 type Start = {
   id: string; at: number; instance: string; formatVersion: number; tool: string; toolVersion: string; schemaHash: string
   build: string; descriptionBytes: number; provider: string; model: string | null; chatId: string | null; turnId: string | null
-  operation: string; arguments: unknown
+  operation: string; arguments: unknown; inputFingerprint?: string; eventOrder?: number
 }
-type Finish = { at: number; durationMs: number; outcome: 'success' | 'failure'; error?: { code: string; origin: string; message: string }; artifacts: string[] }
+type Finish = { eventOrder?: number; at: number; durationMs: number; outcome: 'success' | 'failure'; error?: { code: string; origin: string; message: string }; artifacts: string[]; output?: { textBytes: number; imageCount: number } }
 type Call = Omit<Start, 'arguments'> & { arguments?: unknown; finish?: Finish; outcome: string }
 
 /** Stable fallback grouping removes volatile addresses/IDs, not semantic error words. */
@@ -73,7 +74,10 @@ export function normalizedError(message: string): string {
 export class ToolLedger implements ToolObserver {
   private readonly db: DatabaseSync
   private readonly instance = randomUUID()
+  // A per-host secret prevents fingerprints becoming an offline oracle for sensitive inputs.
+  private readonly fingerprintKey = randomUUID()
   private writes = 0
+  private eventOrder = 0
 
   constructor(readonly path: string, private readonly build: string, private readonly identity: (context: ToolContext) => { model: string | null; turnId: string | null } = () => ({ model: null, turnId: null }), private readonly now = Date.now) {
     mkdirSync(dirname(path), { recursive: true })
@@ -96,8 +100,8 @@ export class ToolLedger implements ToolObserver {
   start(name: string, tool: Tool | undefined, args: Record<string, unknown>, context: ToolContext): string {
     const schemaHash = hash(JSON.stringify(canonical(tool?.inputSchema ?? {})))
     const toolVersion = hash(JSON.stringify({ version: tool?.version ?? 1, schemaHash, description: tool?.description ?? '' }))
-    const row: Start = { id: randomUUID(), at: this.now(), instance: this.instance, formatVersion: 1, tool: name.slice(0, 200), toolVersion, schemaHash,
-      build: this.build, descriptionBytes: Buffer.byteLength(tool?.description ?? ''), provider: context.provider, chatId: context.chatId, ...this.identity(context), operation: (stringOf(args.op) || stringOf(args.target) || (name === 'rocket_ui_run' ? 'live' : 'call')).slice(0, 200), arguments: safeEvidence(args) }
+    const row: Start = { eventOrder: ++this.eventOrder, id: randomUUID(), at: this.now(), instance: this.instance, formatVersion: 1, tool: name.slice(0, 200), toolVersion, schemaHash,
+      build: this.build, descriptionBytes: Buffer.byteLength(tool?.description ?? ''), provider: context.provider, chatId: context.chatId, ...this.identity(context), operation: (stringOf(args.op) || stringOf(args.target) || 'call').slice(0, 200), arguments: safeEvidence(args), inputFingerprint: createHmac('sha256', this.fingerprintKey).update(JSON.stringify(canonical(args))).digest('hex') }
     this.db.prepare('INSERT INTO calls VALUES (?, ?, ?, ?)').run(row.id, row.at, this.instance, JSON.stringify(row))
     if (++this.writes % 100 === 0) this.prune()
     return row.id
@@ -123,12 +127,14 @@ export class ToolLedger implements ToolObserver {
     const message = redactText(explicit?.message ?? (stringOf(metadata.error) || text)).slice(0, 4000)
     const error = result.isError ? { code: explicit?.code ?? 'UNCLASSIFIED', origin: explicit?.origin ?? 'tool', message } : undefined
     const at = this.now()
-    const row: Finish = { at, durationMs: Math.max(0, at - Number(start.at)), outcome: result.isError ? 'failure' : 'success', ...(error ? { error } : {}), artifacts: [...paths].slice(0, 20) }
+    const row: Finish = { eventOrder: ++this.eventOrder, at, durationMs: Math.max(0, at - Number(start.at)), outcome: result.isError ? 'failure' : 'success', ...(error ? { error } : {}), artifacts: [...paths].slice(0, 20),
+      output: { textBytes: result.content.reduce((sum, block) => sum + (block.type === 'text' ? Buffer.byteLength(block.text) : 0), 0),
+        imageCount: result.content.filter(block => block.type === 'image').length } }
     this.db.prepare('INSERT OR IGNORE INTO finishes VALUES (?, ?)').run(id, JSON.stringify(row))
   }
 
   private rows(query: LedgerQuery): Call[] {
-    const rows = this.db.prepare(`SELECT ${query.callId ? 'c.start' : "CASE WHEN json_valid(c.start) THEN json_remove(c.start, '$.arguments') ELSE c.start END"} AS start, f.finish FROM calls c LEFT JOIN finishes f ON c.id=f.id WHERE c.at>=? AND c.at<=? AND (? IS NULL OR c.id=?) ORDER BY c.at DESC, c.id DESC LIMIT ?`).all(query.since ?? 0, query.until ?? this.now(), query.callId ?? null, query.callId ?? null, MAX_CALLS)
+    const rows = this.db.prepare(`SELECT ${query.callId ? 'c.start' : "CASE WHEN json_valid(c.start) THEN json_remove(c.start, '$.arguments') ELSE c.start END"} AS start, f.finish FROM calls c LEFT JOIN finishes f ON c.id=f.id WHERE c.at>=? AND c.at<=? AND (? IS NULL OR c.id=?) ORDER BY c.at DESC, c.rowid DESC LIMIT ?`).all(query.since ?? 0, query.until ?? this.now(), query.callId ?? null, query.callId ?? null, MAX_CALLS)
     return rows.flatMap(raw => {
       try {
         const start = JSON.parse(String(raw.start)) as Start
@@ -165,7 +171,7 @@ export class ToolLedger implements ToolObserver {
     if (!this.callExists(callId)) throw new Error(`Unknown call ID ${callId}.`)
     if (!REVIEW_LIFECYCLES.includes(input.lifecycle)) throw new Error(`Unsupported lifecycle ${input.lifecycle}.`)
     const retryCallId = input.retryCallId ?? null
-    if (retryCallId && !this.callExists(retryCallId)) throw new Error(`Unknown retry call ID ${retryCallId}.`)
+    if (retryCallId) this.validateRetry(callId, retryCallId)
     const at = this.now()
     const existing = this.review(callId)
     const causeCode = input.causeCode === undefined ? existing?.causeCode ?? null : this.boundedNote(input.causeCode, 120)
@@ -178,6 +184,44 @@ export class ToolLedger implements ToolObserver {
       cause_note=excluded.cause_note, proposed_fix=excluded.proposed_fix, retry_call_id=excluded.retry_call_id`).run(
       row.callId, row.at, row.updatedAt, row.lifecycle, row.causeCode, row.causeNote, row.proposedFix, row.retryCallId)
     return row
+  }
+
+  private validateRetry(callId: string, retryCallId: string): void {
+    const original = this.rows({ callId })[0], retry = this.rows({ callId: retryCallId })[0]
+    if (!retry) throw new Error(`Unknown retry call ID ${retryCallId}.`)
+    const order = this.db.prepare('SELECT rowid AS seq FROM calls WHERE id=?')
+    if (!original || callId === retryCallId || original.outcome !== 'failure' || retry.outcome !== 'success'
+      || !original.chatId || original.chatId !== retry.chatId || original.provider !== retry.provider
+      || original.tool !== retry.tool || original.toolVersion !== retry.toolVersion || original.operation !== retry.operation
+      || (original.instance === retry.instance && original.finish?.eventOrder !== undefined && retry.eventOrder !== undefined && retry.eventOrder <= original.finish.eventOrder)
+      || retry.at < original.finish!.at || Number(order.get(retryCallId)?.seq) <= Number(order.get(callId)?.seq)) {
+      throw new Error('Link a later successful call to the same tool, version, operation, provider and chat after this failure finished.')
+    }
+  }
+
+  /** Same-input sequences are evidence, not a claim that the user's task recovered. */
+  private recoveryOf(rows: Call[]): Map<string, keyof ToolRecoveryTotals> {
+    const recovery = new Map<string, keyof ToolRecoveryTotals>()
+    const previous = new Map<string, Call>()
+    for (const row of [...rows].reverse()) {
+      if (row.outcome === 'failure') recovery.set(row.id, 'unknown')
+      if (!row.chatId || !row.turnId || !row.inputFingerprint) continue
+      const key = JSON.stringify([row.instance, row.chatId, row.turnId, row.provider, row.toolVersion, row.tool, row.operation, row.inputFingerprint])
+      const before = previous.get(key)
+      if (before?.outcome === 'failure' && before.finish && before.finish.eventOrder !== undefined && row.eventOrder !== undefined && row.eventOrder > before.finish.eventOrder && row.at >= before.finish.at && row.at - before.finish.at <= 600_000) {
+        if (row.outcome === 'success') recovery.set(before.id, 'sameInputSuccess')
+        if (row.outcome === 'failure') recovery.set(before.id, 'repeatedFailure')
+      }
+      previous.set(key, row)
+    }
+    // Explicit review links may span turns and changed arguments. Validate legacy links too.
+    const links = this.db.prepare('SELECT call_id, retry_call_id FROM reviews WHERE retry_call_id IS NOT NULL').all()
+    for (const link of links) {
+      const id = String(link.call_id)
+      if (!recovery.has(id)) continue
+      try { this.validateRetry(id, String(link.retry_call_id)); recovery.set(id, 'linkedSuccess') } catch { /* Invalid old evidence remains unknown or inferred. */ }
+    }
+    return recovery
   }
 
   linkRetry(callId: string, retryCallId: string): ReviewRecord {
@@ -251,6 +295,73 @@ export class ToolLedger implements ToolObserver {
   prune(): void {
     this.db.prepare('DELETE FROM calls WHERE at < ? AND (instance != ? OR id IN (SELECT id FROM finishes))').run(this.now() - RETENTION_MS, this.instance)
     this.db.prepare('DELETE FROM calls WHERE id IN (SELECT c.id FROM calls c LEFT JOIN finishes f ON c.id=f.id WHERE c.instance != ? OR f.id IS NOT NULL ORDER BY c.at DESC, c.id DESC LIMIT -1 OFFSET ?)').run(this.instance, MAX_CALLS)
+  }
+
+  /** Drop all call evidence and reviews. Active in-flight calls in this host are forgotten. */
+  clear(): void {
+    this.db.exec('DELETE FROM calls')
+  }
+
+  /** Per-tool totals since `since`, for human-readable telemetry (not prompt injection). */
+  statsSince(since: number) {
+    const rows = this.rows({ since })
+    const recovery = this.recoveryOf(rows)
+    type Totals = {
+      calls: number; successes: number; failures: number; interrupted: number; running: number
+      descriptionBytes: number; lastCallAt: number | null; operations: Map<string, number>; output: ToolOutputTotals
+    }
+    const byTool = new Map<string, Totals>()
+    const failures = new Map<string, { tool: string; code: string; message: string; count: number; examples: string[]; recovery: ToolRecoveryTotals }>()
+    for (const row of rows) {
+      const totals = byTool.get(row.tool) ?? {
+        calls: 0, successes: 0, failures: 0, interrupted: 0, running: 0,
+        descriptionBytes: row.descriptionBytes, lastCallAt: null, operations: new Map<string, number>(),
+        output: { measuredCalls: 0, textBytes: 0, imageCount: 0, maxTextBytes: 0, durationMs: 0 }
+      }
+      if (row.finish?.output) {
+        totals.output.measuredCalls++
+        totals.output.textBytes += row.finish.output.textBytes
+        totals.output.imageCount += row.finish.output.imageCount
+        totals.output.maxTextBytes = Math.max(totals.output.maxTextBytes, row.finish.output.textBytes)
+        totals.output.durationMs += row.finish.durationMs
+      }
+      totals.calls++
+      totals.descriptionBytes = row.descriptionBytes
+      totals.lastCallAt = totals.lastCallAt == null ? row.at : Math.max(totals.lastCallAt, row.at)
+      totals.operations.set(row.operation, (totals.operations.get(row.operation) ?? 0) + 1)
+      if (row.outcome === 'success') totals.successes++
+      else if (row.outcome === 'failure') totals.failures++
+      else if (row.outcome === 'interrupted') totals.interrupted++
+      else totals.running++
+      byTool.set(row.tool, totals)
+      if (row.outcome !== 'failure' || !row.finish?.error) continue
+      const error = row.finish.error
+      const fallback = error.code === 'UNCLASSIFIED' ? normalizedError(error.message) : ''
+      const key = JSON.stringify([row.tool, error.code, fallback])
+      const group = failures.get(key) ?? {
+        tool: row.tool, code: error.code, message: fallback || error.message.slice(0, 200), count: 0, examples: [], recovery: { linkedSuccess: 0, sameInputSuccess: 0, repeatedFailure: 0, unknown: 0 }
+      }
+      group.count++
+      group.recovery[recovery.get(row.id) ?? 'unknown']++
+      if (group.examples.length < 3) group.examples.push(row.id)
+      failures.set(key, group)
+    }
+    const tools = [...byTool.entries()].map(([name, totals]) => {
+      const completed = totals.successes + totals.failures
+      const topOps = [...totals.operations.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([operation, count]) => ({ operation, count }))
+      return {
+        name, ...totals, operations: topOps,
+        failRate: completed ? totals.failures / completed : null,
+        descriptionKiB: Math.round(totals.descriptionBytes / 1024 * 10) / 10
+      }
+    }).sort((a, b) => b.calls - a.calls || a.name.localeCompare(b.name))
+    const failureGroups = [...failures.values()].sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool))
+    return {
+      retainedCalls: rows.length, since,
+      totalCalls: rows.length,
+      tools,
+      failureGroups: failureGroups.slice(0, 30)
+    }
   }
 
   close(): void { this.db.close() }

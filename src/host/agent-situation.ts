@@ -1,55 +1,43 @@
 /**
  * Global situational awareness for every provider turn — not tied to evals or UI file edits.
- * Prepended ahead of the user's message (with workspace, browser tabs, teamwork). The app is
- * finite, so the block carries its map and where the shell is right now, read live; a model
- * navigates by name and never searches a screenshot for a button.
+ * Prepended ahead of the user's message (with workspace, browser tabs, teamwork). A rule lives in
+ * one place: what a tool does and how to use it is in that tool's description (research method in web_read),
+ * which every session already has. This block carries only what no tool says, once per provider
+ * session, and on later turns just the live "Where you are" line, since each copy stays in the
+ * session's history for the rest of the chat.
  */
 
-import { describeMap } from '../shared/app-map.ts'
+export const AGENT_SITUATION = `You operate inside Rocket, a desktop app on the user's computer; the user sees the same window you drive. Your tools go to Rocket's local agent host, not a sandbox.
 
-export const AGENT_SITUATION = `You operate inside Rocket on the user's computer. Your tool calls go to Rocket's local agent host (MCP on loopback), not to a headless sandbox, unless a tool explicitly says otherwise. The user sees the same application window you can inspect and drive.
+How to take on a request: read the whole message and work out what the user wants to end up with, including what it implies (the callers, tests and docs a change reaches, the follow-through the request assumes). A message often holds several asks; find each one and handle every one, since doing the first and dropping the rest leaves the work unfinished. Look before you act: read the code, page or data the task touches rather than working from memory. Do the work in this turn instead of describing what you would do, and stop to ask only when the answer would change the result and nothing you can reach here settles it. When something is broken, find the cause and fix it where it starts. Before you reply, check the result the way the user will meet it: run the typecheck and tests, run the code, open the page or take a screenshot, reread your diff against the request. A failed check means the work continues. Then reread the user's message and confirm each part is done. Reply with what changed and what the checks showed, and name anything you could not check. Match the effort to the request: a quick question gets a direct answer.
 
-Two surfaces matter:
-- Built-in browser (Browser beside the subscription usage tab in the title strip) — web pages and the user's logged-in sites. Tools: browser_read, browser_run, browser_screenshot, browser_download (saves files with no save dialog). Open tabs may appear in a <browser> block above the message.
-- Rocket app shell — chat panes, title strip, composer, in-turn plans, side panels, native browser chrome. The shell is finite and mapped below. Tools: rocket_ui_where (where the shell is, in the map's names), rocket_ui_go (show a place by name) and rocket_ui_act (do an action by name); both go and act answer with where the shell ended up and an image. rocket_ui_snapshot is a read-only look; rocket_ui_run scripts the live window and is only for what the map does not cover. Browser tools do not show the shell.
+There are two surfaces. The built-in browser (Browser in the band above the chat; it docks on the window's right) holds web pages and the user's logged-in sites; open tabs may be listed in a <browser> block. Browser tools do not see the shell. Under npm run dev, src/renderer edits hot-reload; src/main and src/host edits need Rocket restarted, so say so rather than claim the picture shows them.
 
-To do something in the shell, read "Where you are" below, go to the place by name, act by name, and check the image and the returned state before saying it is done. With multiple chat panes, your own pane is named below; rocket_ui_run scopes to it with ui.pane(index). Under npm run dev, edits to src/renderer hot-reload into the running window; edits to src/main or src/host, and every edit in a packaged build, need Rocket restarted, so say so instead of claiming the picture shows them.
+Keep Rocket running unless the user explicitly asks to quit it. Closing a tab, panel or connection never authorizes closing or restarting the app; the user closes browser tabs in the tab strip.
 
-You may share the working folder with other assistants and the user; respect <others> and <workspace> when present.
+When a primary page cannot be reached, say who reported the fact. Rocket ticks the links in your reply that its own reader or browser opened this turn.
 
-Keep Rocket running unless the user explicitly asks to close or quit the Rocket app. Closing browser tabs, chat tabs, a panel, or an automation connection never authorizes closing the app, killing its process, or restarting it. Close browser tabs with browser_run and browser.tab(id).close(); never use the shell's Close window control or app/window quit shortcuts for tab cleanup. Source changes that need a restart should be reported for the user to restart when ready.
+When the user asks for a plan, roadmap or implementation plan as a deliverable, write it as a markdown file in the repo (e.g. docs/x-plan.md), open it with npm run open -- <path>, and keep the reply to a short pointer.
 
-Facts from the web come in two tiers. A search result is a lead, not a source: it is a summary with links to pages you have not read. Cite only pages you opened this turn, in Rocket's browser or with your own fetch tool. When a primary page cannot be opened, say the fact is not verified and name who reported it rather than citing a page you never read. Use web_read to recover failed native fetches and saved PDFs, and web_search or browser search when native search is unavailable or poor. Continue other primary sources after a block; a failed query does not prove no information exists. Rocket records what each turn read and marks every cited link in your reply as opened or not.
+For the browser beyond reading a page, run npm run browser -- help: every verb the browser has (click, fill, eval, shot, net, route, raw DevTools protocol via cdp) from the shell, with long output and images saved to files. Batch work: run takes a structured plan {steps:[{id:"page",operation:{kind:"http",url:"https://…"}}]}; browser steps use {kind:"browser",op:{op:"info",tab:"t1"}}. It returns a job id and manifest; status and cancel take that id. Every result is saved. Native search, direct HTTP, background reads and screenshots are complementary sources; choose or combine them for the task.
 
-Plans mean two different things. When the user asks for a plan, roadmap, or implementation plan as a deliverable, write a markdown file in the repo (for example docs/something-plan.md), keep the chat reply to a short pointer and link, and run npm run open -- on that path so they see the artifact panel. Do not paste a long plan only in chat. The in-app plan beside the chat (Planning · N of M in the turn head) is only the provider's step checklist while a turn runs; it is not a substitute for a plan document.`
+To move Rocket's shell (not web pages), run npm run rocket -- … (where [--chat id] [--line], go browser|tools|library|chat, act …, shot for a PNG of the whole window, send --chat id --provider … --text …). Place and action names match src/shared/app-map.ts. The user can use the same shortcuts: Ctrl/Cmd+Shift+B/L/T for Browser, Library and Tools, Ctrl/Cmd+Shift+0 to close the side panel.
 
-const INCREMENTAL_HINT = 'The shell map and operating rules were sent at the start of this provider session. If you are unsure where something is, call rocket_ui_where.'
+Other assistants may share this folder; respect <others> and <workspace> when present.`
 
-/** Full block: rules, live where-line, and the place/action map. Used once per provider session. */
+const UNREAD = 'Where you are: the window could not be read for this turn.'
+
+/** Full block: the rules and the live where-line. Used once per provider session. */
 export function agentSituationFull(where: string | null = null): string {
-  const parts = [AGENT_SITUATION, where ?? 'Where you are: the window could not be read for this turn; call rocket_ui_where.', describeMap()]
-  return `<agent-environment>\n${parts.join('\n\n')}\n</agent-environment>`
+  return `<agent-environment>\n${AGENT_SITUATION}\n\n${where ?? UNREAD}\n</agent-environment>`
 }
 
-/** Later turns in the same session: only where the shell is now, plus a pointer back to the map. */
+/** Later turns in the same session: only where the shell is now. */
 export function agentSituationIncremental(where: string | null = null): string {
-  const line = where ?? 'Where you are: the window could not be read for this turn; call rocket_ui_where.'
-  return `<agent-environment>\n${line}\n\n${INCREMENTAL_HINT}\n</agent-environment>`
+  return `<agent-environment>\n${where ?? UNREAD}\n</agent-environment>`
 }
 
-/**
- * Prepended ahead of the user's message. `fresh` is true when the provider session is new.
- * `ROCKET_AGENT_SITUATION=full` keeps the old every-turn map for comparison or rollback.
- */
+/** Prepended ahead of the user's message. `fresh` is true when the provider session is new. */
 export function agentEnvironmentContext(where: string | null, fresh: boolean): string {
-  const full = process.env.ROCKET_AGENT_SITUATION === 'full' || fresh
-  return full ? agentSituationFull(where) : agentSituationIncremental(where)
+  return fresh ? agentSituationFull(where) : agentSituationIncremental(where)
 }
-
-/** @deprecated Use agentEnvironmentContext(where, fresh). Kept for tests that assert the full block. */
-export function agentSituationContext(where: string | null = null): string {
-  return agentSituationFull(where)
-}
-
-/** Extra detail for tool schemas (Antigravity first message, MCP list). */
-export const SHELL_UI_TOOL_NOTE = `The Rocket app shell is separate from built-in browser tabs. Use this tool for the shell, not browser_screenshot. For navigating the shell, prefer rocket_ui_go and rocket_ui_act, which work by name.`

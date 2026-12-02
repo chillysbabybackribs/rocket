@@ -1,15 +1,15 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { AppWindow, Camera, Eraser, Globe, Monitor, Paintbrush, SquareDashed, Trash2, X } from 'lucide-react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { AppWindow, Eraser, Globe, Monitor, Paintbrush, SquareDashed, Trash2, X } from 'lucide-react'
 import { MAX_IMAGE_BYTES, type CaptureRequest, type CaptureResult, type CaptureSource } from '../../../shared/types.ts'
 import { addDraftFiles, draftOf, updateDraft } from '../drafts.ts'
-import { NativeOverlay, anchoredOverlay } from './NativeOverlay.tsx'
+import { NativeOverlay } from './NativeOverlay.tsx'
 import { showNotice } from './AttachmentMenu.tsx'
 
-// The composer's camera (docs/mockups/screen-capture.html): capture the browser page, Rocket, any
-// other window, the screen, or a region, review it, draw on it, and add it to the draft the camera
-// belongs to. Main does the capturing (src/main/capture.ts); nothing here talks to a provider, and
-// nothing is sent. The destination is fixed when the menu opens, so clicking another pane while a
-// capture is under way cannot redirect it.
+// Screen capture (docs/mockups/screen-capture.html), started from the composer's + menu: capture
+// the browser page, Rocket, any other window, the screen, or a region, review it, draw on it, and
+// add it to the draft the menu belongs to. Main does the capturing (src/main/capture.ts); nothing
+// here talks to a provider, and nothing is sent. The destination is fixed when a capture starts,
+// so clicking another pane while it is under way cannot redirect it.
 
 const COLORS = [['Red', '#ff3b30'], ['Yellow', '#ffd60a'], ['Blue', '#0a84ff'], ['White', '#ffffff']] as const
 const PEN = 4
@@ -24,16 +24,27 @@ type Shot = { result: CaptureResult; request: CaptureRequest }
 const settle = (extra = 0): Promise<void> => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, extra))))
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : 'The capture failed. Try again.')
 
-export function CaptureButton({ draftKey, title, disabled }: { draftKey: string; title: string; disabled: boolean }) {
-  const button = useRef<HTMLButtonElement>(null)
+/** What the composer's + menu offers to capture, in its order. */
+export type CaptureKind = 'page' | 'rocket' | 'apps' | 'screen' | 'region'
+export const CAPTURE_ITEMS: Array<[CaptureKind, typeof Globe, string, string]> = [
+  ['page', Globe, 'Browser page', 'What is visible in the current tab'],
+  ['rocket', AppWindow, 'Rocket window', 'Chats, browser and panels as they are'],
+  ['apps', AppWindow, 'Another app\'s window…', 'Terminal, Firefox, Files or anything open'],
+  ['screen', Monitor, 'Entire screen', 'The screen the pointer is on'],
+  ['region', SquareDashed, 'Select a region…', 'Drag over anything on screen']
+]
+
+/**
+ * A capture into one draft: `start` runs it from a menu item, and `overlays` (the window picker
+ * and the review) must be rendered by whoever holds it.
+ */
+export function useCapture(draftKey: string, title: string): { start: (kind: CaptureKind) => void; busy: boolean; overlays: ReactNode } {
   const target = useRef<Target>({ key: draftKey, title })
-  const [menu, setMenu] = useState(false)
   const [picker, setPicker] = useState<CaptureSource[] | 'loading' | null>(null)
   const [shot, setShot] = useState<Shot | null>(null)
   const [busy, setBusy] = useState(false)
 
   const take = async (request: CaptureRequest): Promise<void> => {
-    setMenu(false)
     setBusy(true)
     try {
       await settle(request.kind === 'source' ? 120 : 0)
@@ -46,7 +57,6 @@ export function CaptureButton({ draftKey, title, disabled }: { draftKey: string;
     }
   }
   const openPicker = async (): Promise<void> => {
-    setMenu(false)
     setPicker('loading')
     try { setPicker(await window.rocket.capture.sources()) } catch (error) { setPicker(null); showNotice(messageOf(error)) }
   }
@@ -60,57 +70,22 @@ export function CaptureButton({ draftKey, title, disabled }: { draftKey: string;
     setTimeout(() => { if (draftOf(key).fresh === added[0]!.id) updateDraft(key, { fresh: null }) }, 1600)
     showNotice(`Added ${file.name} to ${to}${to.endsWith('…') ? '' : '.'} Nothing was sent.`, () => updateDraft(key, { attachments: draftOf(key).attachments.filter((each) => !ids.has(each.id)) }))
   }
+  const start = (kind: CaptureKind): void => {
+    target.current = { key: draftKey, title }
+    if (kind === 'apps') void openPicker()
+    else void take({ kind } as CaptureRequest)
+  }
 
-  return (
+  const overlays = (
     <>
-      <button ref={button} type="button" className="composer-attach composer-capture" aria-label="Capture" title="Capture the screen into this draft" aria-haspopup="menu" aria-expanded={menu}
-        disabled={disabled || busy} onClick={() => { target.current = { key: draftKey, title }; setMenu(!menu) }}>
-        <Camera size={16} />
-      </button>
-      {menu && <CaptureMenu anchor={button.current} onClose={() => setMenu(false)} onPick={(kind) => {
-        if (kind === 'apps') void openPicker()
-        else void take({ kind } as CaptureRequest)
-      }} />}
       {picker && <NativeOverlay slot="modal" onDismiss={() => setPicker(null)}><SourcePicker sources={picker} onCancel={() => setPicker(null)} onPick={(id) => { setPicker(null); void take({ kind: 'source', id }) }} /></NativeOverlay>}
       {shot && <NativeOverlay slot="modal" onDismiss={() => setShot(null)}><Review shot={shot.result} to={target.current.title} onCancel={() => setShot(null)} onAdd={(file) => void add(file)}
         onRetake={() => { const request = shot.request; setShot(null); if (request.kind === 'source') void openPicker(); else void take(request) }} /></NativeOverlay>}
     </>
   )
+  return { start, busy, overlays }
 }
 
-type MenuKind = 'page' | 'rocket' | 'apps' | 'screen' | 'region'
-
-function CaptureMenu({ anchor, onClose, onPick }: { anchor: HTMLElement | null; onClose: () => void; onPick: (kind: MenuKind) => void }) {
-  const items: Array<[MenuKind, typeof Globe, string, string]> = [
-    ['page', Globe, 'Browser page', 'What is visible in the current tab'],
-    ['rocket', AppWindow, 'Rocket window', 'Chats, browser and panels as they are'],
-    ['apps', AppWindow, 'Another app\'s window…', 'Terminal, Firefox, Files or anything open'],
-    ['screen', Monitor, 'Entire screen', 'The screen the pointer is on'],
-    ['region', SquareDashed, 'Select a region…', 'Drag over anything on screen']
-  ]
-  return (
-    <NativeOverlay anchor={anchor} place={size => anchoredOverlay(anchor, size, true)} onDismiss={onClose}>
-      <div className="attachment-menu capture-menu" role="menu" aria-label="Capture"
-        onKeyDown={(event) => {
-          if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); onClose(); anchor?.focus(); return }
-          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-          event.preventDefault()
-          const all = [...event.currentTarget.querySelectorAll<HTMLElement>('[role=menuitem]')]
-          const index = all.indexOf(event.currentTarget.ownerDocument.activeElement as HTMLElement)
-          all.at(event.key === 'ArrowDown' ? (index + 1) % all.length : index - 1)?.focus()
-        }}>
-        {items.map(([kind, Icon, label, detail]) => (
-          <button key={kind} type="button" role="menuitem" className="attachment-menu-item capture-item" onClick={() => onPick(kind)}>
-            <Icon size={15} /><span><span>{label}</span><small>{detail}</small></span>
-          </button>
-        ))}
-        <div className="attachment-picker-foot">Adds to this chat's draft. You review it first; nothing is sent.</div>
-      </div>
-    </NativeOverlay>
-  )
-}
-
-/** NativeOverlay owns placement; the HTML dialog owns keyboard focus inside it. */
 function useModal(onCancel: () => void) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {

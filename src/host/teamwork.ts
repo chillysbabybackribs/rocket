@@ -118,7 +118,17 @@ export class Teamwork {
     let changed: string[] = []
     try {
       const top = await repoRoot(chat.cwd)
-      if (!top) return []
+      if (!top) {
+        if (!this.store.turn(turn.id)?.changes) {
+          const current = this.store.turn(turn.id)
+          if (current) {
+            const settled = { ...current, changes: { files: 0, added: 0, removed: 0, undone: false } }
+            this.store.updateTurn(settled)
+            this.options.changed?.(publicTurn(settled))
+          }
+        }
+        return []
+      }
       await this.queue(top, async () => {
         const end = await snapshot(top)
         if (end) this.ends.set(turn.chatId, end)
@@ -141,6 +151,15 @@ export class Teamwork {
           } catch (error) {
             // The record is a courtesy to the window; the commit below must not wait on it.
             this.options.warn?.(`A turn's changes could not be read: ${messageOf(error)}`, { chatId: turn.chatId })
+          }
+        }
+        // Tell the transcript file changes are settled, even when the count is zero.
+        if (!this.store.turn(turn.id)?.changes) {
+          const current = this.store.turn(turn.id)
+          if (current) {
+            const settled = { ...current, changes: { files: 0, added: 0, removed: 0, undone: false } }
+            this.store.updateTurn(settled)
+            this.options.changed?.(publicTurn(settled))
           }
         }
         if (!this.options.commit) return
@@ -173,6 +192,8 @@ export class Teamwork {
     if (!turn || !kept || !chat) return { offered: false, reason: 'The record of this turn is gone.' }
     if (turn.changes?.undone) return { offered: false, reason: 'Already undone.' }
     if (!kept.startTree || !kept.endTree) return { offered: false, reason: 'Undo needs the snapshots of the turn, and this turn has none.' }
+    // Undo puts back the files named in the kept patch; a cut patch names only some of them.
+    if (kept.truncated) return { offered: false, reason: 'Only part of what this turn changed is kept, so it cannot all be put back.' }
     const top = await repoRoot(chat.cwd)
     if (!top) return { offered: false, reason: 'The folder is not a git repository any more.' }
     if (await this.busy(top)) return { offered: false, reason: 'A turn is running in this folder.' }

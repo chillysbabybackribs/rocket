@@ -28,6 +28,9 @@ export class Overlays {
     if (url !== 'about:blank' || !isOverlaySlot(slot) || this.surfaces.has(slot)) return { action: 'deny' }
     return {
       action: 'allow',
+      // Electron 45 no longer reliably carries the opener's unsandboxed renderer
+      // into child windows. These overlays share the shell's React tree and need it.
+      overrideBrowserWindowOptions: { webPreferences: { sandbox: false } },
       createWindow: options => {
         const view = new WebContentsView({
           webContents: (options as { webContents?: WebContents }).webContents,

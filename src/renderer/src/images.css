@@ -1,9 +1,6 @@
 /* Image controls share Rocket's composer tokens; only the receiving pane is a drop target. */
 .pane { position: relative; }
 .composer-entry { position: relative; }
-.composer-attach { flex: none; width: 28px; height: 28px; border-radius: 6px; color: var(--text-3); display: grid; place-items: center; }
-.composer-attach:hover { color: var(--text); background: var(--hover); }
-.composer-bar .composer-folder { min-width: 0; margin-right: auto; }
 .composer-bar { gap: 5px; }
 .image-attachments { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
 .user-message { width: fit-content; max-width: 85%; margin: 0 0 24px auto; }
@@ -33,7 +30,7 @@
 .image-preview-bar span { overflow-wrap: anywhere; }
 .image-preview-bar button { display: grid; place-items: center; padding: 5px; color: var(--text-2); }
 .image-preview > img { display: block; max-width: 82vw; max-height: 76vh; object-fit: contain; }
-.image-thumbnail:focus-visible, .image-remove:focus-visible, .composer-attach:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.image-thumbnail:focus-visible, .image-remove:focus-visible, .composer-add:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* A draft with file cards wraps rather than scrolling sideways, as in the file mockup. */
 .image-attachments.is-draft:has(.file-attachment) { flex-wrap: wrap; overflow-x: visible; }

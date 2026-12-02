@@ -1,15 +1,37 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCipheriv } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import {
   chromiumTime,
   decryptChromium,
   deriveChromiumKey,
   hostMatches,
+  keepSessionCookie,
   mapSameSite,
+  resolveChromiumCookieValue,
+  SESSION_COOKIE_DAYS,
   toElectronCookie,
+  unpartitionedChromiumRows,
   type RawCookie
 } from './cookie-import.ts'
+
+it('keeps partitioned cookies from overwriting an unpartitioned cookie of the same identity', () => {
+  for (const modern of [true, false]) {
+    const db = new DatabaseSync(':memory:')
+    try {
+      db.exec('create table cookies (host_key text, name text, encrypted_value blob, value text, path text, expires_utc integer, is_secure integer, is_httponly integer, samesite integer'
+        + (modern ? ', top_frame_site_key text' : '') + ')')
+      db.exec("insert into cookies (host_key, name, value, expires_utc) values ('.example.com', 'session', 'original', 13469326587585462)")
+      if (modern) db.exec("insert into cookies (host_key, name, value, top_frame_site_key) values ('.example.com', 'session', 'scoped', 'https://other.example')")
+      const result = unpartitionedChromiumRows(db)
+      assert.equal(result.partitionSkipped, modern ? 1 : 0)
+      assert.equal(result.rows.length, 1)
+      assert.equal(result.rows[0].value, 'original')
+      assert.equal(result.rows[0].expires_utc, 13469326587585462n)
+    } finally { db.close() }
+  }
+})
 
 // Encrypt a value the way Chromium does on Linux, so decryptChromium can be tested without a
 // keyring or a real profile: v10/v11 tag, AES-128-CBC, the 32-byte host hash prepended.
@@ -44,6 +66,24 @@ describe('chromium cookie decryption', () => {
     const wrong = deriveChromiumKey('different-password')
     // A wrong key may yield garbage or fail padding; either way it must not throw.
     assert.doesNotThrow(() => decryptChromium(encrypted, wrong))
+  })
+})
+
+describe('resolveChromiumCookieValue', () => {
+  const key = deriveChromiumKey('a-fake-safe-storage-password')
+
+  it('uses a decrypted v11 value', () => {
+    const encrypted = encryptLikeChromium('from-blob', key, 'v11')
+    assert.equal(resolveChromiumCookieValue(encrypted, '', key), 'from-blob')
+  })
+
+  it('falls back to the plaintext value column when the blob is missing', () => {
+    assert.equal(resolveChromiumCookieValue(null, 'legacy-plain', key), 'legacy-plain')
+  })
+
+  it('returns null when the blob cannot be decrypted and the value column is empty', () => {
+    assert.equal(resolveChromiumCookieValue(Buffer.from('plain'), '', key), null)
+    assert.equal(resolveChromiumCookieValue(null, '', key), null)
   })
 })
 
@@ -118,5 +158,32 @@ describe('conversion to an Electron cookie', () => {
   it('leaves expirationDate unset for a session cookie', () => {
     const details = toElectronCookie({ ...base, expires: 0 })
     assert.equal(details.expirationDate, undefined)
+  })
+})
+
+describe('keeping session cookies across a quit', () => {
+  const now = 1_800_000_000_000
+  const session = { name: 'sid', value: 'abc', domain: '.example.com', path: '/', secure: true, httpOnly: true, session: true, sameSite: 'lax' as const }
+
+  it('gives a session cookie an expiry SESSION_COOKIE_DAYS ahead', () => {
+    const details = keepSessionCookie(session as Electron.Cookie, now)
+    assert.equal(details.expirationDate, now / 1000 + SESSION_COOKIE_DAYS * 86_400)
+  })
+
+  it('keeps the cookie attributes and a domain cookie’s domain', () => {
+    const details = keepSessionCookie(session as Electron.Cookie, now)
+    assert.equal(details.url, 'https://example.com/')
+    assert.equal(details.domain, '.example.com')
+    assert.equal(details.name, 'sid')
+    assert.equal(details.value, 'abc')
+    assert.equal(details.secure, true)
+    assert.equal(details.httpOnly, true)
+    assert.equal(details.sameSite, 'lax')
+  })
+
+  it('leaves the domain unset for a host-only cookie', () => {
+    const details = keepSessionCookie({ ...session, domain: 'app.example.com', secure: false } as Electron.Cookie, now)
+    assert.equal(details.url, 'http://app.example.com/')
+    assert.equal(details.domain, undefined)
   })
 })

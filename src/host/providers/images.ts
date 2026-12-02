@@ -5,8 +5,8 @@ import type { ProviderAttachment, ProviderImage } from '../attachments.ts'
 // What every adapter sends for a message's attachments. Images go as pixels where the provider
 // takes them. A PDF or text file goes as text inside the message (a PDF's extracted text), within
 // a budget, with the stored file's path so a model can read past the budget or open a scanned PDF
-// with its own tools. Every provider receives files the same way, Antigravity included: no
-// provider's native document input is relied on yet.
+// with its own tools. Every provider receives files the same way; Antigravity images use view_file
+// via antigravityMessageText. No provider's native document input is relied on yet.
 
 const FILE_CHARS = 60_000
 const MESSAGE_FILE_CHARS = 120_000
@@ -68,4 +68,21 @@ export function cursorImageContent(text: string, attachments: ProviderAttachment
 export function codexImageContent(text: string, attachments: ProviderAttachment[] = []) {
   const input = attachmentInput(text, attachments)
   return [{ type: 'text', text: input.text }, ...input.images.map(image => ({ type: 'localImage', path: image.path }))]
+}
+
+/** Antigravity stdin is text-only; staged image paths are sent with an explicit view_file instruction. */
+export function antigravityMessageText(text: string, attachments: ProviderAttachment[] = []): string {
+  const input = attachmentInput(text, attachments, false)
+  const images = attachments.filter((each): each is ProviderImage => !isFileAttachment(each))
+  if (!images.length) return input.text
+  const listing = images.map((image) =>
+    `- ${JSON.stringify(image.name)} (${image.mimeType}, ${image.width}×${image.height}, attachment ${image.id}): ${JSON.stringify(image.path)}`
+  ).join('\n')
+  const block = [
+    '<attached-images>',
+    'The user attached image file(s) on disk. Before answering about their appearance, read each path with your view_file tool.',
+    listing,
+    '</attached-images>'
+  ].join('\n')
+  return [block, input.text].filter(Boolean).join('\n\n')
 }

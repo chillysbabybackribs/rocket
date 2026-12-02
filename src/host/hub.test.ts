@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { HostEvent } from '../shared/types.ts'
-import { Hub, type TurnTiming } from './hub.ts'
+import { Hub, plainText, withoutOutput, type TurnTiming } from './hub.ts'
+import { behaviorContext } from './behavior.ts'
+import { screenshotPaths } from '../shared/screenshots.ts'
 import { unavailableUsage, type OpenUnprompted, type PrepareRequest, type ProviderAdapter, type RunRequest, type RunResult, type TurnSink } from './providers/provider.ts'
 import { Store } from './store.ts'
 import { AttachmentStore } from './attachments.ts'
@@ -10,6 +12,47 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { FileAttachment, ImageAttachment } from '../shared/types.ts'
+
+test('every provider and model receives revised behavior on fresh and resumed turns across chats', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rocket-behavior-hub-'))
+  const store = new Store(':memory:')
+  const adapter = new FakeAdapter()
+  const seen: boolean[] = []
+  const hub = new Hub(store, { claude: adapter, codex: adapter, cursor: adapter, antigravity: adapter }, () => {}, undefined,
+    async (_chat, _provider, fresh) => { seen.push(fresh); return behaviorContext(root) })
+  try {
+    for (const provider of ['claude', 'codex', 'cursor', 'antigravity'] as const) {
+      const chat = hub.createChat(root)
+      for (const model of ['model-a', 'model-b']) {
+        const summary = `Current understanding for ${provider} ${model}`
+        await writeFile(join(root, 'behavior.md'), summary)
+        const count = adapter.ran.length
+        const turnId = hub.send(chat.id, provider, model, 'Use the available capabilities')
+        for (let tries = 0; adapter.ran.length === count && tries < 200; tries++) {
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+        assert.equal(adapter.ran.length, count + 1)
+        assert.ok(adapter.ran.at(-1)!.text.includes(summary))
+        assert.equal(adapter.ran.at(-1)!.model, model)
+        adapter.complete()
+        await hub.waitForTurn(chat.id, { turnId, timeoutMs: 5_000 })
+      }
+    }
+    assert.deepEqual(seen, [true, false, true, false, true, false, true, false])
+  } finally {
+    store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('history pages keep screenshot indexes when tool output is omitted', () => {
+  const page = withoutOutput({ type: 'tool', id: 'capture', turnId: 'turn', kind: 'command', label: 'capture', status: 'done', output: 'saved /tmp/first.png and /tmp/second.webp' })
+  assert.equal(page.type, 'tool')
+  if (page.type !== 'tool') return
+  assert.equal(page.output, '')
+  assert.deepEqual(screenshotPaths(page), ['/tmp/first.png', '/tmp/second.webp'])
+  assert.deepEqual(withoutOutput(page), page)
+})
 
 test('image-only messages, queues, restart restoration and provider handoffs retain image references', async () => {
   const store = new Store(':memory:')
@@ -41,7 +84,11 @@ test('image-only messages, queues, restart restoration and provider handoffs ret
   assert.equal(second.ran[1].attachments?.[0].id, image.id)
   second.complete()
   await hub.waitForTurn(chat.id)
-  await assert.rejects(hub.post(chat.id, 'antigravity', null, '', [image]), /cannot receive images/)
+  await hub.post(chat.id, 'antigravity', null, 'What is in the screenshot?', [image])
+  assert.equal(second.ran.at(-1)?.text, 'What is in the screenshot?')
+  assert.equal(second.ran.at(-1)?.attachments?.[0].id, image.id)
+  second.complete()
+  await hub.waitForTurn(chat.id)
   // Files travel as text, so a text-only provider takes them.
   const file: FileAttachment = { kind: 'file', id: 'file-1', name: 'brief.pdf', format: 'pdf', mimeType: 'application/pdf', size: 100, chars: 20, pages: 1 }
   await hub.post(chat.id, 'antigravity', null, 'Read this', [file])
@@ -51,13 +98,58 @@ test('image-only messages, queues, restart restoration and provider handoffs ret
   store.close()
 })
 
+test('a chat summary counts turns, names the model and shows the newest answer, live while it streams', async () => {
+  const store = new Store(':memory:')
+  const adapter = new FakeAdapter()
+  const hub = new Hub(store, { claude: adapter, codex: adapter, cursor: adapter, antigravity: adapter }, () => {})
+  const chat = hub.createChat('/work')
+  assert.deepEqual(hub.chatSummary(chat.id), { turns: 0, lastModel: null, lastReply: null })
+  adapter.answer = (sink) => {
+    sink.model('model-a')
+    sink.item({ type: 'assistant', id: 'a1', turnId: 't', text: 'First answer.', streaming: false })
+  }
+  await hub.post(chat.id, 'claude', null, 'one')
+  adapter.complete()
+  await hub.waitForTurn(chat.id)
+  assert.deepEqual(hub.chatSummary(chat.id), { turns: 1, lastModel: 'model-a', lastReply: 'First answer.' })
+  adapter.answer = (sink) => sink.item({ type: 'assistant', id: 'a2', turnId: 't', text: 'Still   writing\nthis', streaming: true })
+  await hub.post(chat.id, 'claude', null, 'two')
+  assert.equal(hub.chatSummary(chat.id).lastReply, 'Still writing this')
+  assert.equal(hub.chatSummary(chat.id).turns, 2)
+  adapter.complete()
+  await hub.waitForTurn(chat.id)
+  store.close()
+})
+
+test('a reply shown as plain text loses its markdown marks but keeps its words', () => {
+  assert.equal(plainText('## Done\n**Saved** the `store.ts` change.\n> quoted snake_case_name'), 'Done\nSaved the store.ts change.\nquoted snake_case_name')
+})
+
+test('renaming keeps the chat in its place and refuses an empty title', () => {
+  const store = new Store(':memory:')
+  const adapter = new FakeAdapter()
+  const events: HostEvent[] = []
+  const hub = new Hub(store, { claude: adapter, codex: adapter, cursor: adapter, antigravity: adapter }, (event) => events.push(event))
+  const chat = hub.createChat('/work')
+  const renamed = hub.renameChat(chat.id, '  Release   checklist ')
+  assert.equal(renamed.title, 'Release checklist')
+  assert.equal(renamed.updatedAt, chat.updatedAt)
+  assert.equal(store.chat(chat.id)?.title, 'Release checklist')
+  assert.deepEqual(events.at(-1), { type: 'chat', chat: renamed })
+  assert.throws(() => hub.renameChat(chat.id, '   '), /Give the chat a title/)
+  store.close()
+})
+
 /** An adapter that records what it was asked and answers a turn when the test says so. */
 class FakeAdapter implements ProviderAdapter {
   readonly id = 'claude' as const
   prepared: PrepareRequest[] = []
   ran: RunRequest[] = []
   forgotten: string[] = []
-  answer: ((sink: TurnSink) => void) | null = null
+  answer: ((sink: TurnSink) => void) | null = (sink) => {
+    const turnId = this.ran.at(-1)!.turnId
+    sink.item({ type: 'assistant', id: `${turnId}:test-reply`, turnId, text: 'Test response.', streaming: false })
+  }
   private finish: ((result: RunResult) => void) | null = null
 
   run(request: RunRequest, sink: TurnSink): Promise<RunResult> {
@@ -130,17 +222,22 @@ test('prepare for the next new chat passes the folder it will start in, and neve
 test('a turn reports when it first showed anything and when it first showed text', async () => {
   const { adapter, hub, timings, ended } = setup()
   const chat = hub.createChat('/work')
+  let attempts = 0
   adapter.answer = (sink) => {
-    sink.item({ type: 'tool', id: 'tool', turnId: 't', kind: 'read', label: 'file', status: 'running', output: '' })
-    sink.item({ type: 'assistant', id: 'a', turnId: 't', text: '', streaming: true })
+    if (attempts++ === 0) {
+      sink.item({ type: 'tool', id: 'tool', turnId: 't', kind: 'read', label: 'file', status: 'running', output: '' })
+      sink.item({ type: 'assistant', id: 'a', turnId: 't', text: '', streaming: true })
+    } else sink.item({ type: 'assistant', id: 'recovered', turnId: 't', text: 'Recovered.', streaming: false })
   }
   hub.send(chat.id, 'claude', null, 'hello')
   assert.equal(timings.length, 0)
   adapter.complete()
+  while (adapter.ran.length < 2) await new Promise((resolve) => setImmediate(resolve))
+  adapter.complete()
   await ended()
   assert.equal(timings[0]!.status, 'completed')
   assert.equal(typeof timings[0]!.firstEventMs, 'number')
-  assert.equal(timings[0]!.firstTextMs, null, 'an empty reply row and a tool call are not text')
+  assert.ok(timings[0]!.firstTextMs !== null, 'the recovery reply is text')
 
   timings.length = 0
   adapter.answer = (sink) => {
@@ -151,6 +248,21 @@ test('a turn reports when it first showed anything and when it first showed text
   adapter.complete()
   await ended()
   assert.ok(timings[0]!.firstTextMs !== null && timings[0]!.firstTextMs >= timings[0]!.firstEventMs!)
+})
+
+test('a completed empty turn gets one recovery attempt and then a visible failure', async () => {
+  const { adapter, hub, ended } = setup()
+  const chat = hub.createChat('/work')
+  adapter.answer = () => {}
+  hub.send(chat.id, 'claude', null, 'Pull the image from the page')
+  adapter.complete()
+  while (adapter.ran.length < 2) await new Promise((resolve) => setImmediate(resolve))
+  assert.match(adapter.ran[1]!.text, /Continue the task now with the available tools/)
+  adapter.complete()
+  await ended()
+  const snapshot = hub.openChat(chat.id)
+  assert.equal(snapshot.turns.at(-1)!.status, 'failed')
+  assert.match(snapshot.items.findLast((item) => item.type === 'notice')?.type === 'notice' ? snapshot.items.findLast((item) => item.type === 'notice')!.text : '', /automatic recovery attempt/)
 })
 
 test('changing the folder drops every provider\'s warm session for the chat', () => {
@@ -178,6 +290,7 @@ test('a failed turn the provider had started answering is not handed back to it'
   await ended()
 
   // That one failed before the provider did anything, so its message is still owed.
+  adapter.answer = (sink) => sink.item({ type: 'assistant', id: 'third-reply', turnId: 't', text: 'Third response.', streaming: false })
   timings.length = 0
   hub.send(chat.id, 'claude', null, 'third')
   assert.equal(adapter.ran[2]!.handoff?.turns, 1)
@@ -211,6 +324,38 @@ test('a session that was lost is told the app\'s context again', async () => {
   await ended()
   assert.deepEqual(asked, [true, false, true])
   assert.deepEqual(adapter.ran.map((request) => request.text), ['<tabs>\n\none', 'two', '<tabs>\n\ntwo'])
+})
+
+test('a message sent to be orchestrated says so to the context, also after waiting in the queue, and a worker chat keeps its parent', async () => {
+  const adapter = new FakeAdapter()
+  const timings: TurnTiming[] = []
+  const told: Array<{ id: string; orchestrate: boolean }> = []
+  const adapters = { claude: adapter, codex: adapter, cursor: adapter, antigravity: adapter }
+  const store = new Store(':memory:')
+  const hub = new Hub(store, adapters, () => {}, (timing) => timings.push(timing), async (_chat, _provider, _fresh, turn) => {
+    told.push(turn)
+    return null
+  })
+  const ended = async (count: number): Promise<void> => { while (timings.length < count) await new Promise((resolve) => setImmediate(resolve)) }
+  const chat = hub.createChat('/work')
+  await hub.post(chat.id, 'claude', null, 'plan this', [], true)
+  // Cursor cannot take words into a running turn, so this waits for the next one.
+  await hub.post(chat.id, 'cursor', null, 'and this', [], true)
+  await new Promise((resolve) => setImmediate(resolve))
+  adapter.complete()
+  await ended(1)
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  adapter.complete()
+  await ended(2)
+  await hub.post(chat.id, 'claude', null, 'plain', [])
+  await new Promise((resolve) => setImmediate(resolve))
+  adapter.complete()
+  await ended(3)
+  assert.deepEqual(told.map((turn) => turn.orchestrate), [true, true, false])
+  const worker = hub.createChat('/work', 'Worker: read', chat.id)
+  assert.equal(store.chat(worker.id)?.parentId, chat.id)
+  assert.equal(store.chat(chat.id)?.parentId, undefined)
 })
 
 test("a goal's turn does not name the chat after the app's message", async () => {
@@ -418,6 +563,7 @@ test("a turn's tokens are kept on it and reported with its timing; the latest re
   adapter.answer = (sink) => {
     sink.tokens({ input: 10, cached: 0, output: 1, context: 10, contextWindow: null })
     sink.tokens({ input: 900, cached: 800, output: 40, context: 500, contextWindow: 200_000 })
+    sink.item({ type: 'assistant', id: 'tokens-reply', turnId: 't', text: 'Token report.', streaming: false })
   }
   hub.send(chat.id, 'claude', null, 'hello')
   adapter.complete()
@@ -431,7 +577,10 @@ test('a page leaves finished tool output out and serves it on request; the turn 
   const { adapter, hub, ended } = setup()
   const chat = hub.createChat('/work')
   const turnId = (): string => adapter.ran.at(-1)!.turnId
-  adapter.answer = (sink) => sink.item({ type: 'tool', id: 'done-call', turnId: turnId(), kind: 'command', label: 'ls', status: 'done', output: 'a.txt\nb.txt' })
+  adapter.answer = (sink) => {
+    sink.item({ type: 'tool', id: 'done-call', turnId: turnId(), kind: 'command', label: 'ls', status: 'done', output: 'a.txt\nb.txt' })
+    sink.item({ type: 'assistant', id: 'done-reply', turnId: turnId(), text: 'Here are the files.', streaming: false })
+  }
   hub.send(chat.id, 'claude', null, 'list')
   adapter.complete()
   await ended()
@@ -440,14 +589,17 @@ test('a page leaves finished tool output out and serves it on request; the turn 
   assert.equal(hub.itemOutput(chat.id, 'done-call'), 'a.txt\nb.txt')
   assert.throws(() => hub.itemOutput(chat.id, 'no-such-step'), /no longer in this chat/)
 
-  adapter.answer = (sink) => sink.item({ type: 'tool', id: 'live-call', turnId: turnId(), kind: 'command', label: 'cat', status: 'done', output: 'streamed so far' })
+  adapter.answer = (sink) => {
+    sink.item({ type: 'tool', id: 'live-call', turnId: turnId(), kind: 'command', label: 'cat', status: 'done', output: 'streamed so far' })
+    sink.item({ type: 'assistant', id: 'live-reply', turnId: turnId(), text: 'Here is the file.', streaming: false })
+  }
   hub.send(chat.id, 'claude', null, 'again')
   const live = hub.openChat(chat.id).items.find((item) => item.id === 'live-call')
   assert.deepEqual(live?.type === 'tool' && [live.output, live.outputLength], ['streamed so far', undefined])
   adapter.complete()
 })
 
-test('a turn records the pages it opened against the pages its reply cites, and the next message is told of the unopened ones', async () => {
+test('a turn records the pages it opened against the pages its reply cites', async () => {
   const { adapter, hub, ended } = setup()
   const chat = hub.createChat('/work')
   adapter.answer = (sink) => {
@@ -469,10 +621,9 @@ test('a turn records the pages it opened against the pages its reply cites, and 
       { url: 'https://news.example.org/story', opened: false }
     ]
   })
-  adapter.answer = null
+  adapter.answer = (sink) => sink.item({ type: 'assistant', id: 'price-reply', turnId: 't', text: 'The price is unchanged.', streaming: false })
   hub.send(chat.id, 'codex', null, 'And the price?')
-  assert.match(adapter.ran[1]!.text, /^<sources>\nThe last reply in this chat cited a page its turn never opened: https:\/\/news\.example\.org\/story\./)
-  assert.ok(adapter.ran[1]!.text.endsWith('\n\nAnd the price?'))
+  assert.equal(adapter.ran[1]!.text, 'And the price?', 'unopened citations are not raised with the next message')
   adapter.complete()
   await hub.waitForTurn(chat.id)
   assert.equal(hub.openChat(chat.id).turns.at(-1)!.sources, null, 'a reply that cites nothing has no record')
@@ -538,7 +689,7 @@ test('a picture a provider made is shown from Rocket\'s own copy, ends its turn 
     assert.ok(!JSON.stringify(events).includes(jpegBase64.slice(0, 40)), 'the provider\'s bytes never leave the hub')
     assert.ok(!JSON.stringify(store.turnItems(chat.id, turnId)).includes('"source"'))
 
-    adapter.answer = null
+    adapter.answer = (sink) => sink.item({ type: 'assistant', id: 'description-reply', turnId: 't', text: 'The image shows a neon horizon.', streaming: false })
     const next = hub.send(chat.id, 'claude', null, 'now describe it')
     const nextEnded = hub.waitForTurn(chat.id, { turnId: next, timeoutMs: 5_000 })
     await new Promise((resolve) => setImmediate(resolve))
@@ -550,4 +701,20 @@ test('a picture a provider made is shown from Rocket\'s own copy, ends its turn 
     store.close()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('the effort chosen for a message reaches the provider, also when the message waits behind a running turn', async () => {
+  const { adapter, hub } = setup()
+  const chat = hub.createChat('/work')
+  await hub.post(chat.id, 'codex', 'gpt-6-astra', 'first', [], false, 'max')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(adapter.ran.at(-1)?.effort, 'max')
+  // Cursor cannot take words mid-turn here, so this one waits for the first turn to end.
+  await hub.post(chat.id, 'cursor', null, 'second', [], false, 'high')
+  assert.equal(adapter.ran.length, 1)
+  adapter.complete()
+  const poll = (): Promise<void> => new Promise((resolve) => { const check = (): void => (adapter.ran.length > 1 ? resolve() : void setImmediate(check)); check() })
+  await poll()
+  assert.equal(adapter.ran.at(-1)?.effort, 'high')
+  assert.equal(adapter.ran.at(-1)?.text.endsWith('second'), true)
 })

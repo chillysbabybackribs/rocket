@@ -1,12 +1,12 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test, expect, section } from './app'
 import { jpegBase64 } from '../fixtures/image'
 import { pdfBytes } from '../fixtures/pdf'
 
-// The library (docs/library-plan.md, slice 1): a chat's attachments and the files it opens are on
+// The library (README **Library**): a chat's attachments and the files it opens are on
 // the shelf with real previews, the filters and search narrow it, a card opens beside the chat and
-// goes back, and the app map and library_list see the same shelf.
+// goes back, and the app map filters match the same shelf.
 test('the library shelves a chat’s files, filters them, and opens one beside the chat', async ({ rocket }) => {
   const { page, workspace } = rocket
   await writeFile(join(workspace, 'plan.md'), '# Library plan\n\nShip the grid first, then the viewers.\n')
@@ -23,7 +23,7 @@ test('the library shelves a chat’s files, filters them, and opens one beside t
   await page.getByRole('link', { name: 'Plan', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Artifact preview' })).toBeVisible()
 
-  const library = page.getByRole('complementary', { name: 'Library', exact: true })
+  const library = page.getByRole('complementary', { name: 'Files', exact: true })
   await test.step('The toolbar opens the shelf: the attachments and the opened plan, with previews', async () => {
     await (await section(page, 'Library')).click()
     await expect(library).toBeVisible()
@@ -63,28 +63,31 @@ test('the library shelves a chat’s files, filters them, and opens one beside t
     const file = page.getByRole('region', { name: 'Library file' })
     await expect(file.locator('.attachment-page')).toHaveCount(1)
     await rocket.capture('library-open-pdf')
-    await file.getByRole('button', { name: 'Library', exact: true }).click()
+    await file.getByRole('button', { name: 'Files', exact: true }).click()
     await expect(library.locator('.lib-card.is-selected .lib-name')).toHaveText('onboarding-brief.pdf')
   })
 
-  await test.step('The app map and library_list see the same shelf', async () => {
+  await test.step('A file can be removed from the shelf without deleting it on disk', async () => {
+    page.once('dialog', (dialog) => dialog.accept())
+    await library.locator('.lib-card').filter({ hasText: 'invite.ts' }).hover()
+    await library.getByRole('button', { name: 'Remove invite.ts from the library' }).click()
+    await expect(library.locator('.lib-card')).toHaveCount(3)
+    await expect(library.locator('.lib-count')).toHaveText('3 of 3')
+    await expect(page.getByRole('button', { name: 'Preview invite.ts' })).toBeVisible()
+  })
+
+  await test.step('The app map filters match the shelf', async () => {
     const went = await page.evaluate(() => window.rocketMap.go('library', { kind: 'markdown' }))
     expect(went.ok).toBe(true)
-    expect(went.where.library).toMatchObject({ shown: 1, total: 4, filters: { kind: 'markdown' } })
+    expect(went.where.library).toMatchObject({ shown: 1, total: 3, filters: { kind: 'markdown' } })
     await expect(library.locator('.lib-card')).toHaveCount(1)
     const refused = await page.evaluate(() => window.rocketMap.go('library', { kind: 'spreadsheet' }))
     expect(refused.ok ? '' : refused.error).toContain('kind is one of')
     const cleared = await page.evaluate(() => window.rocketMap.act('library.clear'))
-    expect(cleared.where.library?.shown).toBe(4)
+    expect(cleared.where.library?.shown).toBe(3)
 
-    const state = JSON.parse(await readFile(join(rocket.profile, 'tool-channel.json'), 'utf8')) as { port: number; secret: string }
-    const response = await fetch(`http://127.0.0.1:${state.port}/mcp/${state.secret}/claude/library-check`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'library_list', arguments: { kind: 'pdf' } } })
-    })
-    const payload = await response.json() as { result: { isError?: boolean; content: Array<{ text?: string }> } }
-    expect(payload.result.isError).toBeFalsy()
-    expect(payload.result.content[0]!.text).toMatch(/^1 of 4 files/)
-    expect(payload.result.content[0]!.text).toContain('onboarding-brief.pdf')
+    await page.evaluate(() => window.rocketMap.go('library', { kind: 'pdf' }))
+    await expect(library.locator('.lib-card')).toHaveCount(1)
+    await expect(library.locator('.lib-card')).toContainText('onboarding-brief.pdf')
   })
 })

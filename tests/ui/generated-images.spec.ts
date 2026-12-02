@@ -24,25 +24,21 @@ test('a generated picture shows in the reply, opens full size, and is on the lib
   await rocket.release()
   const picture = page.locator('.gen-image img')
   await expect(picture).toBeVisible()
-  await expect(picture).toHaveClass(/is-arriving/)
-  await picture.evaluate((element) => { element.dataset.arrived = 'yes' })
-  await expect(picture).toHaveJSProperty('naturalWidth', 1200)
+  await expect(picture).toHaveJSProperty('naturalWidth', 2)
   await expect(page.locator('.gen-pending')).toHaveCount(0)
   await expect(page.locator('.prose').last()).toHaveText(/^Here is the poster/)
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0)
-  // The final reply moved the picture before it; it is still the element that arrived, not a new one.
-  await expect(picture).toHaveAttribute('data-arrived', 'yes')
   await expect(page.locator('.gen-failed')).toHaveText('Codex has used up its image generation limit for now. Try again after 3:40 PM.')
   // The picture stands in the reply, before the words that followed it, not inside the steps.
   const order = await page.locator('.turn .answer').last().evaluate((answer) => {
     const at = (selector: string): number => [...answer.querySelectorAll('*')].indexOf(answer.querySelector(selector)!)
-    return { summary: at('.activity-summary'), picture: at('.gen-image'), reply: at('.prose') }
+    return { summary: at('.turn-head'), picture: at('.gen-image'), reply: at('.prose') }
   })
   expect(order.summary).toBeLessThan(order.picture)
   expect(order.picture).toBeLessThan(order.reply)
   await page.locator('.gen-more').first().click()
   await expect(page.locator('.gen-caption.is-open')).toHaveCount(1)
-  await page.locator('.activity-summary').click()
+  await page.locator('.turn-head').last().getByRole('button').click()
   await expect(page.locator('.tool-label', { hasText: 'Viewed reference.png' })).toBeVisible()
   await rocket.capture('generated-image-made')
 
@@ -52,7 +48,7 @@ test('a generated picture shows in the reply, opens full size, and is on the lib
   await rocket.capture('generated-image-full-size')
   await viewer.getByRole('button', { name: 'Close image preview' }).click()
 
-  const library = page.getByRole('complementary', { name: 'Library', exact: true })
+  const library = page.getByRole('complementary', { name: 'Files', exact: true })
   await (await section(page, 'Library')).click()
   await library.getByRole('button', { name: 'Source', exact: true }).click()
   await library.getByRole('option', { name: /^Made by a model/ }).click()

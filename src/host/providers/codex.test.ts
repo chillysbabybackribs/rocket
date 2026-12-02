@@ -1,9 +1,30 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { codexItem, codexTokens, CodexAdapter, imageLimitText } from './codex.ts'
+import { codexEnvironment, codexItem, codexTokens, CodexAdapter, imageLimitText } from './codex.ts'
 import type { TurnSink } from './provider.ts'
 
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
+test('API-key Codex uses Rocket’s private CODEX_HOME and does not inherit shell credentials', () => {
+  const beforeKey = process.env.OPENAI_API_KEY
+  const beforeHome = process.env.CODEX_HOME
+  process.env.OPENAI_API_KEY = 'shell-key'
+  process.env.CODEX_HOME = '/user/codex'
+  try {
+    const env = codexEnvironment('profile-key', '/rocket/profile')
+    assert.equal(env.OPENAI_API_KEY, undefined)
+    assert.equal(env.CODEX_HOME, '/rocket/profile/openai-codex')
+    assert.equal(process.env.OPENAI_API_KEY, 'shell-key')
+    const subscription = codexEnvironment(null, '/rocket/profile')
+    assert.equal(subscription.OPENAI_API_KEY, undefined)
+    assert.equal(subscription.CODEX_HOME, '/user/codex')
+  } finally {
+    if (beforeKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = beforeKey
+    if (beforeHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = beforeHome
+  }
+})
 
 for (const idSource of ['reply', 'notification']) {
   test(`early Stop waits for the Codex turn ID from its ${idSource} and interrupts remotely once`, async () => {
@@ -112,4 +133,40 @@ test('Codex viewing an image is a small step naming the file', () => {
   assert.deepEqual(codexItem({ type: 'imageView', id: 'v1', path: 'file:///tmp/kit/prompt-kit.png' }, 't', true), {
     type: 'tool', id: 't:v1', turnId: 't', kind: 'other', status: 'done', label: 'Viewed prompt-kit.png', output: '/tmp/kit/prompt-kit.png'
   })
+})
+
+test('models carry Codex\'s effort levels and default, and every turn sends an effort: the chosen one or Rocket\'s strongest automatic level', async () => {
+  const adapter = new CodexAdapter(() => {})
+  const turns: unknown[] = []
+  const internals = adapter as unknown as { client: unknown; onNotification(notification: unknown): void }
+  const level = (reasoningEffort: string) => ({ reasoningEffort, description: `${reasoningEffort} words` })
+  internals.client = {
+    connected: true,
+    request: async (method: string, params: unknown) => {
+      if (method === 'model/list') return { data: [
+        { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', description: 'Workhorse', isDefault: true, supportedReasoningEfforts: [level('low'), level('max'), level('ultra')], defaultReasoningEffort: 'low' },
+        { id: 'gpt-6-astra', displayName: 'GPT-6-Astra', description: 'Frontier', isDefault: false, supportedReasoningEfforts: [level('low'), level('medium')], defaultReasoningEffort: 'medium' },
+        { id: 'plain', displayName: 'Plain', description: '', isDefault: false }
+      ] }
+      if (method === 'thread/start') return { thread: { id: 'thread', model: 'gpt-6.1-sol' } }
+      if (method === 'turn/start') {
+        turns.push(params)
+        setImmediate(() => internals.onNotification({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: `t${turns.length}`, status: 'completed' } } }))
+        return { turn: { id: `t${turns.length}` } }
+      }
+      return {}
+    }
+  }
+  const models = await adapter.models()
+  assert.deepEqual(models[0], { id: 'gpt-6.1-sol', label: 'GPT-6.1-Sol', description: 'Workhorse', isDefault: true, efforts: [{ id: 'low', description: 'low words' }, { id: 'max', description: 'max words' }, { id: 'ultra', description: 'ultra words' }], defaultEffort: 'low' })
+  assert.equal(models[2]!.efforts, undefined, 'a model without levels gets no effort control')
+
+  const sink: TurnSink = { session() {}, model() {}, item() {}, delta() {}, usage() {}, tokens() {}, activity() {} }
+  const run = (model: string | null, effort: string | null) => adapter.run({ chatId: 'chat', turnId: `local-${turns.length}`, cwd: '/work', sessionId: turns.length ? 'thread' : null, model, effort, text: 'hi', handoff: null }, sink)
+  assert.deepEqual(await run('gpt-6-astra', 'medium'), { status: 'completed' })
+  assert.deepEqual(await run('gpt-6-astra', null), { status: 'completed' })
+  assert.deepEqual(await run(null, 'max'), { status: 'completed' })
+  assert.deepEqual(await run(null, null), { status: 'completed' })
+  assert.deepEqual(turns.map((params) => (params as { effort?: string }).effort), ['medium', 'medium', 'max', 'ultra'],
+    'Automatic effort sends the strongest live level, since Codex keeps the last one for the thread')
 })

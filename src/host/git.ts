@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { copyFile, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -11,18 +11,57 @@ import { oneLine } from './json.ts'
 // the user's index, staged changes and branch are never touched by taking one.
 
 const TIMEOUT_MS = 15_000
+const WORKSPACE_PROFILE = '.rocket-profile'
 /** States in which a commit would land in the middle of something the user is doing by hand. */
 const IN_PROGRESS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply']
 
-function git(top: string, args: string[], options: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
+function git(top: string, args: string[], options: { input?: string; env?: Record<string, string>; pathspecMagic?: boolean } = {}): Promise<string> {
   return new Promise((done, fail) => {
     // Paths are passed as they are: a file named `a[1].ts` is that file, not a pattern.
-    const child = execFile('git', ['--literal-pathspecs', '-C', top, ...args], {
+    const pathspecFlags = options.pathspecMagic ? [] : ['--literal-pathspecs']
+    const child = execFile('git', [...pathspecFlags, '-C', top, ...args], {
       timeout: TIMEOUT_MS, maxBuffer: 32_000_000, env: { ...process.env, ...options.env }
     }, (error, stdout, stderr) => (error ? fail(new Error(oneLine(stderr || error.message, 300))) : done(stdout)))
     // A git that exits before reading its input reports why itself; the broken pipe adds nothing.
     child.stdin?.on('error', () => {})
     child.stdin?.end(options.input ?? '')
+  })
+}
+
+/**
+ * The first `limit` characters of a git command's output, and whether there was more. Git is
+ * stopped once the limit is passed, so a turn that rewrote megabytes of generated files costs a
+ * bounded read instead of failing on a full buffer.
+ */
+function gitHead(top: string, args: string[], limit: number): Promise<{ text: string; more: boolean }> {
+  return new Promise((done, fail) => {
+    const child = spawn('git', ['--literal-pathspecs', '-C', top, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const chunks: string[] = []
+    let length = 0
+    let more = false
+    let stderr = ''
+    const timer = setTimeout(() => child.kill(), TIMEOUT_MS)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      if (more) return
+      chunks.push(chunk)
+      length += chunk.length
+      if (length > limit) {
+        more = true
+        child.kill()
+      }
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => { if (stderr.length < 4_000) stderr += chunk })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      fail(error)
+    })
+    child.on('close', (code, signal) => {
+      clearTimeout(timer)
+      if (more || code === 0) return done({ text: chunks.join(''), more })
+      fail(new Error(oneLine(stderr || (signal ? `git was stopped (${signal})` : `git exited with ${code}`), 300)))
+    })
   })
 }
 
@@ -58,7 +97,10 @@ export async function snapshot(top: string): Promise<string | null> {
     const index = await gitPath(top, 'rocket-index')
     if (!existsSync(index)) await copyFile(await gitPath(top, 'index'), index).catch(() => {})
     const env = { GIT_INDEX_FILE: index }
-    await git(top, ['add', '-A'], { env })
+    // Older private indexes may already contain profile files. Drop them without reading or
+    // changing the on-disk profile, then exclude the directory even when it is not ignored.
+    await git(top, ['rm', '--cached', '-rfq', '--ignore-unmatch', '--', WORKSPACE_PROFILE], { env })
+    await git(top, ['add', '-A', '--', '.', `:(top,exclude,literal)${WORKSPACE_PROFILE}`], { env, pathspecMagic: true })
     return (await git(top, ['write-tree'], { env })).trim() || null
   } catch {
     return null
@@ -78,8 +120,8 @@ export const PATCH_LIMIT = 2_000_000
 export async function patchBetween(top: string, before: string, after: string, paths: string[]): Promise<{ patch: string; truncated: boolean }> {
   if (before === after || !paths.length) return { patch: '', truncated: false }
   // `git diff` has no --pathspec-from-file; the paths go on the command line, literal under --literal-pathspecs.
-  const text = await git(top, ['diff', '--no-color', '--no-renames', '--no-ext-diff', before, after, '--', ...paths])
-  if (text.length <= PATCH_LIMIT) return { patch: text, truncated: false }
+  const { text, more } = await gitHead(top, ['diff', '--no-color', '--no-renames', '--no-ext-diff', before, after, '--', ...paths], PATCH_LIMIT)
+  if (!more) return { patch: text, truncated: false }
   // Cut at a file boundary, so what is shown is whole files.
   const cut = text.lastIndexOf('\ndiff --git ', PATCH_LIMIT)
   return { patch: text.slice(0, cut > 0 ? cut : PATCH_LIMIT), truncated: true }
@@ -116,13 +158,17 @@ export async function commitBlocker(top: string): Promise<string | null> {
  * hold nothing new. Hooks are not run: this is the app keeping a record, not a person publishing.
  */
 export async function commitPaths(top: string, paths: string[], message: string): Promise<string[]> {
-  const wanted = new Set(paths)
+  const wanted = new Set(paths.filter(path => path !== WORKSPACE_PROFILE && !path.startsWith(`${WORKSPACE_PROFILE}/`)))
+  if (!wanted.size) return []
   const status = nul(await git(top, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']))
-  const dirty = status.map((entry) => entry.slice(3)).filter((path) => wanted.has(path))
+    .filter((entry) => wanted.has(entry.slice(3)))
+  const dirty = [...new Set(status.map((entry) => entry.slice(3)))]
   if (!dirty.length) return []
-  const input = dirty.join('\0')
+  // A file already deleted from both the index and the folder ("D ") matches nothing for `add`,
+  // which then refuses the whole list; the commit below takes its deletion from the pathspec alone.
+  const toAdd = [...new Set(status.filter((entry) => !entry.startsWith('D ')).map((entry) => entry.slice(3)))]
   const fromInput = ['--pathspec-from-file=-', '--pathspec-file-nul']
-  await git(top, ['add', '-A', ...fromInput], { input })
-  await git(top, ['commit', '-q', '--no-verify', '-m', message, ...fromInput], { input })
+  if (toAdd.length) await git(top, ['add', '-A', ...fromInput], { input: toAdd.join('\0') })
+  await git(top, ['commit', '-q', '--no-verify', '-m', message, ...fromInput], { input: dirty.join('\0') })
   return dirty
 }

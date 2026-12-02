@@ -3,3 +3,11 @@ out
 dist
 *.tsbuildinfo
 .artifacts/
+
+# A workspace-local profile can contain chats, cookies, journal entries and credentials.
+/.rocket-profile/
+
+# one-off captures and check output at the repo root
+/result.json
+/live-*.har.json
+/.tmp-*.har

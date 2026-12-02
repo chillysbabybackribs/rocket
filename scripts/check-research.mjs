@@ -26,7 +26,6 @@ const context = { provider: 'codex', chatId: 'research-validation' }
 const checks = [
   ['html', 'web_read', { url: 'https://github.com/mozilla/readability', max: 1500 }],
   ['pdf', 'web_read', { url: 'https://arxiv.org/pdf/2608.14611', max: 1500 }],
-  ['search', 'web_search', { query: 'site:github.com/mozilla/readability Readability' }],
   ['blocked-destination', 'web_read', { url: 'https://openai.com/index/navier-stokes-solution/', max: 1500 }]
 ]
 const results = []
@@ -40,7 +39,6 @@ try {
   }
 } finally {
   await writeFile(join(folder, 'results.json'), JSON.stringify(results, null, 2))
-  await call('browser_run', { code: 'await tab.close(); return "Validation tab closed"' }).catch(() => {})
 }
 console.log(`Results: ${folder}/results.json`)
 if (results.some(r => r.isError && r.name !== 'blocked-destination')) process.exitCode = 1

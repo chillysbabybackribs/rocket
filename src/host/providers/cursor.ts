@@ -13,7 +13,7 @@ import { clipOutput, jsonPreview, messageOf, recordOf, stringOf } from '../json.
 import { JsonRpcPeerError, StdioJsonRpcClient, type JsonRpcNotification, type JsonRpcRequest } from '../stdio-json-rpc.ts'
 import { cursorUsage } from '../usage-parsers.ts'
 import {
-  itemId, planItem, TOOL_SERVER, unavailableUsage,
+  itemId, TOOL_SERVER, unavailableUsage,
   type PrepareRequest, type ProviderAdapter, type RunRequest, type RunResult, type ToolEndpoint, type TurnSink
 } from './provider.ts'
 
@@ -35,11 +35,8 @@ import {
 //   `sessionCapabilities.list` and image prompts; not `session/resume` or `session/fork`.
 // - Permission requests are answered with the broadest allow offered: the app has no approval
 //   prompts yet.
-// - (ACP spec, read 2026-10-05; not yet seen live from cursor-agent) The agent's plan is the
-//   `plan` session update, `entries: [{content, priority, status: 'pending'|'in_progress'|
-//   'completed'}]`, the whole list each time; it becomes the turn's plan item. Cursor's own
-//   `cursor/update_todos` carries no session id; Rocket maps todos to the plan item on the
-//   session that most recently streamed (or the sole active turn when only one is running).
+// - ACP `plan` updates and Cursor's `cursor/update_todos` extension are consumed without adding
+//   transcript rows; Rocket does not show provider todo lists.
 // - The model list is whatever a session's setup reports in `models.availableModels`; an id is
 //   `<base>[<key>=<value>,…]` and only an id listed there verbatim can be selected.
 // - (cursor-agent 2026.10.01 bundle, read 2026-10-05) The ACP schema it ships allows `usage` on
@@ -363,8 +360,6 @@ export class CursorAdapter implements ProviderAdapter {
     const turn = this.activeTurnForExtension()
     if (!turn) return
     if (method === 'cursor/update_todos') {
-      const plan = planFromTodos(turn.turnId, params.todos)
-      if (plan) turn.sink.item(plan)
       return
     }
     if (method === 'cursor/task') {
@@ -381,11 +376,6 @@ export class CursorAdapter implements ProviderAdapter {
     if (this.active.size === 1) return [...this.active.values()][0]
     return undefined
   }
-}
-
-/** Cursor `cursor/update_todos` → the turn's plan item (same shape as the ACP `plan` update). */
-export function planFromTodos(turnId: string, todos: unknown): Item | null {
-  return planItem(turnId, todos, (entry) => stringOf(entry.content) || stringOf(entry.title))
 }
 
 /** ACP `usage_update` on a session update, when cursor-agent sends it. */
@@ -427,10 +417,7 @@ export class UpdateTranslator {
       case 'tool_call':
       case 'tool_call_update':
         return this.tool(update)
-      case 'plan': {
-        const item = planItem(this.turnId, update.entries, (entry) => stringOf(entry.content))
-        return item ? [{ type: 'item', item }] : []
-      }
+      case 'plan': return []
       default:
         return []
     }
@@ -545,14 +532,14 @@ function allowOption(params: Record<string, unknown>): string {
 }
 
 // Cursor's own ACP extensions. A question or plan approval would hold the turn for a human, and
-// the app's questions never block (`ask_user`), so a question is skipped with a pointer to that
+// blocking ACP questions never hold the turn; they are skipped with a pointer to the reply
 // tool and a plan is accepted, as an unattended session would. The docs call todos and task
 // completions notifications but give them responses too; answered as requests, they are accepted.
 const CURSOR_EXTENSIONS: Record<string, (params: Record<string, unknown>) => unknown> = {
   'cursor/ask_question': () => ({
     outcome: {
       outcome: 'skipped',
-      reason: 'Nobody is waiting on this session. Ask with the ask_user tool instead, which posts the question to the user without holding the turn, and carry on with what the answer does not change.'
+      reason: 'Nobody is waiting on this session. Put the question in your reply and carry on with what the answer does not change.'
     }
   }),
   'cursor/create_plan': () => ({ outcome: { outcome: 'accepted' } }),

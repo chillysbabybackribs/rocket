@@ -59,6 +59,6 @@ test('the map prints every place and action with its parameters', () => {
   const text = describeMap()
   for (const name of Object.keys(PLACES)) assert.ok(text.includes(`- ${name}`), name)
   for (const name of Object.keys(ACTIONS)) assert.ok(text.includes(`- ${name}`), name)
-  assert.ok(text.includes('id: file id from library_list (required)'))
-  assert.ok(text.indexOf('Places (rocket_ui_go)') < text.indexOf('Actions (rocket_ui_act)'))
+  assert.ok(text.includes('id: file id (required)'))
+  assert.ok(text.indexOf('Places (go)') < text.indexOf('Actions (act)'))
 })

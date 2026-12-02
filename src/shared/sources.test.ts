@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { citationMarks, openedUrl, pageKey, sourcesNotice, turnSources, urlsIn } from './sources.ts'
+import { citationMarks, openedUrl, pageKey, turnSources, urlsIn } from './sources.ts'
 
 test('a page key is the host and path, with www, the fragment, a trailing slash and tracking parameters dropped', () => {
   assert.equal(pageKey('https://www.Example.com/docs/'), 'example.com/docs')
@@ -37,12 +37,4 @@ test('a turn’s sources mark each cited page opened or not, by page, and are nu
   assert.deepEqual(citationMarks(sources), { 'example.com/docs': true, 'news.example.org/story': false })
   assert.equal(turnSources([], ['No links here, and file:///tmp/a.md is not a page']), null)
   assert.equal(citationMarks(null), undefined)
-})
-
-test('the next message is told about unopened citations, and nothing when every citation was opened', () => {
-  const notice = sourcesNotice({ opened: [], cited: [{ url: 'https://a.com/x', opened: false }, { url: 'https://b.com', opened: true }] })
-  assert.match(notice!, /^<sources>\nThe last reply in this chat cited a page its turn never opened: https:\/\/a\.com\/x\./)
-  assert.ok(notice!.includes('not verified'))
-  assert.equal(sourcesNotice({ opened: [], cited: [{ url: 'https://b.com', opened: true }] }), null)
-  assert.equal(sourcesNotice(null), null)
 })

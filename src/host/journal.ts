@@ -33,6 +33,8 @@ export type TimingReading = {
   error?: string | null
   firstEventMs: number | null
   firstTextMs: number | null
+  /** Time the app spent building the context before calling the provider; told apart from provider time. */
+  contextMs?: number | null
   totalMs: number
   /** What the turn cost, when its provider says. */
   tokens?: TurnTokens | null
@@ -172,7 +174,8 @@ export class Journal {
     const label = `${timing.provider}${timing.model ? ` (${timing.model})` : ''}`
     const details = {
       chatId: timing.chatId, provider: timing.provider, model: timing.model,
-      firstEventMs: timing.firstEventMs, firstTextMs: timing.firstTextMs, totalMs: Math.round(timing.totalMs),
+      firstEventMs: timing.firstEventMs, firstTextMs: timing.firstTextMs, contextMs: timing.contextMs ?? null,
+      totalMs: Math.round(timing.totalMs),
       ...(timing.tokens ? { tokens: timing.tokens } : {})
     }
     if (timing.status === 'failed') {

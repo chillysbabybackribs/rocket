@@ -9,7 +9,7 @@ import type { Note, Store } from './store.ts'
 
 // What a session is told about the folder it works in, so it does not spend its first calls
 // finding out: which files there are, and what earlier sessions (of any provider) wrote down
-// about the project with the `remember` tool. It rides at the head of the first message of a
+// about the project. It rides at the head of the first message of a
 // new session. Later messages carry only notes saved since, by someone else.
 
 const execFileAsync = promisify(execFile)
@@ -134,7 +134,7 @@ export function workspaceContext(store: Store): (chatId: string, provider: Provi
     if (!map && !notes.length) return null
     const parts = [`<workspace>\nYou are working in ${oneLine(cwd, 300)}.`]
     if (map) parts.push(`Its files, one line per folder ("+N deeper" counts files in folders not listed), so you need not list them yourself:\n${map}`)
-    if (notes.length) parts.push(`Notes earlier sessions saved about this folder (add to them with the remember tool):\n${renderNotes(notes)}`)
+    if (notes.length) parts.push(`Notes earlier sessions saved about this folder:\n${renderNotes(notes)}`)
     return `${parts.join('\n\n')}\n</workspace>`
   }
 }

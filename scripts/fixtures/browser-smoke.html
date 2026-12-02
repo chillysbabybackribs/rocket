@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Smoke Fixture Alpha</title>
+  <style>
+    #tall { height: 2800px; background: linear-gradient(#f8fafc, #cbd5e1); }
+    #drag-box { width: 120px; height: 48px; background: #3b82f6; color: #fff; display: flex; align-items: center; justify-content: center; user-select: none; }
+  </style>
+</head>
+<body>
+  <h1 id="top">Smoke fixture</h1>
+  <input id="upload" type="file" aria-label="Upload file" />
+  <p><a href="#bottom" id="hash-link">Jump to bottom</a></p>
+  <iframe src="browser-smoke-frame.html" title="inner"></iframe>
+  <div id="drag-box">Drag me</div>
+  <div id="tall"></div>
+  <p id="bottom">Bottom anchor</p>
+  <button id="confirm-btn" type="button">Confirm</button>
+  <a id="dl" download="smoke.txt" href="data:text/plain,smoke-download">Save file</a>
+  <script>
+    document.getElementById('confirm-btn').onclick = () => { confirm('Proceed with smoke test?'); };
+  </script>
+</body>
+</html>

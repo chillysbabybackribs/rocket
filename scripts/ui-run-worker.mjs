@@ -24,10 +24,10 @@ parentPort.on('message', reply => {
 const expression = (fn, arg) => `(${fn})(${arg === undefined ? '' : JSON.stringify(arg)})`
 function locator(surface, chain = []) {
   const result = {}
-  for (const method of ['getByRole', 'getByText', 'getByLabel', 'getByPlaceholder', 'getByTestId', 'locator', 'filter', 'nth', 'first', 'last']) {
+  for (const method of ['getByRole', 'getByText', 'getByLabel', 'getByPlaceholder', 'getByTestId', 'getByTitle', 'locator', 'filter', 'nth', 'first', 'last']) {
     result[method] = (...args) => locator(surface, [...chain, { method, args }])
   }
-  for (const method of ['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'hover', 'check', 'uncheck', 'selectOption', 'scrollIntoViewIfNeeded', 'waitFor', 'count', 'isVisible', 'isEnabled', 'textContent', 'innerText', 'inputValue', 'getAttribute', 'boundingBox']) {
+  for (const method of ['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'hover', 'check', 'uncheck', 'selectOption', 'scrollIntoViewIfNeeded', 'waitFor', 'count', 'isVisible', 'isEnabled', 'textContent', 'innerText', 'allTextContents', 'allInnerTexts', 'inputValue', 'getAttribute', 'boundingBox']) {
     result[method] = (...args) => call({ type: 'locator', surface, chain, method, args })
   }
   result.evaluate = (fn, arg) => call({ type: 'evaluate', surface, chain, expression: `(element) => (${fn})(element, ${arg === undefined ? 'undefined' : JSON.stringify(arg)})` })

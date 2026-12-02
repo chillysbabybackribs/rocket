@@ -157,7 +157,23 @@ export class AttachmentStore {
     } catch {
       throw new Error('The generated image is not a PNG, JPEG, WebP or GIF Rocket can keep, or it is too large. Ask for it again in one of those formats.')
     }
-    const image: ImageAttachment = { kind: 'image', ...info, id: randomUUID(), name: generatedName(caption, info.mimeType), size: bytes.length }
+    try {
+      return await this.keep(bytes, info, generatedName(caption, info.mimeType))
+    } catch (error) {
+      throw new Error(`Rocket could not save the generated image (${messageOf(error)}). Check there is free disk space, then ask for it again.`)
+    }
+  }
+
+  /** A picture texted from the user's phone, kept like one pasted into the composer. */
+  async keepPhoneImage(path: string): Promise<ImageAttachment> {
+    const bytes = await readFile(path)
+    const info = inspectImage(bytes)
+    return this.keep(bytes, info, `phone-image.${info.mimeType === 'image/jpeg' ? 'jpg' : info.mimeType.split('/')[1]}`)
+  }
+
+  /** Without ImageMagick the picture is its own thumbnail. */
+  private async keep(bytes: Uint8Array, info: ReturnType<typeof inspectImage>, name: string): Promise<ImageAttachment> {
+    const image: ImageAttachment = { kind: 'image', ...info, id: randomUUID(), name, size: bytes.length }
     await mkdir(this.directory, { recursive: true })
     try {
       await writeFile(this.path(image), bytes)
@@ -167,7 +183,7 @@ export class AttachmentStore {
       return image
     } catch (error) {
       await this.remove(image.id)
-      throw new Error(`Rocket could not save the generated image (${messageOf(error)}). Check there is free disk space, then ask for it again.`)
+      throw error
     }
   }
 

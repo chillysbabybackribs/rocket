@@ -6,19 +6,19 @@ import { failureResult, textResult, type Tool } from './registry.ts'
 export function orchestratorTools(runner: () => Orchestrator): Tool[] {
   return [{
     name: 'orchestrator',
-    description: 'Run a continuous user-requested task from this owning chat. Start only when the user asks for continuous orchestration. Dispatch fresh worker chats, review their actual reports, and checkpoint progress/next questions in a readable Markdown file. The host continues review turns when this turn ends; there is no fixed round limit. All turns use provider default models. User notes in the progress file and chat messages steer future work. Stop prevents new dispatch; drain finishes current workers. Workers cannot control other runs. Return progress updates to the user and do not confuse completed turns or report existence with verified work.',
+    description: 'Long-running multi-round orchestration, only when the user explicitly asks for it. Dispatches worker chats, reviews their reports and checkpoints in a Markdown progress file; the host continues review turns with no round limit. Not for single-turn delegation.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['start', 'status', 'dispatch', 'checkpoint', 'wait', 'resume', 'stop'] },
-        task: { type: 'string', description: 'Start: the user task. Dispatch: one focused follow-up assignment.' },
-        provider: { type: 'string', enum: PROVIDERS.map(provider => provider.id), description: 'Dispatch: worker provider; its configured default model is used.' },
-        summary: { type: 'string', description: 'Checkpoint: clear progress and accepted findings, with limitations.' },
-        next: { type: 'string', description: 'Checkpoint: the next question/action based on gathered evidence.' },
+        task: { type: 'string', description: 'Start: the user task. Dispatch: one follow-up assignment.' },
+        provider: { type: 'string', enum: PROVIDERS.map(provider => provider.id), description: 'Dispatch: worker provider (default model).' },
+        summary: { type: 'string', description: 'Checkpoint: progress and accepted findings, with limits.' },
+        next: { type: 'string', description: 'Checkpoint: next question or action.' },
         taskId: { type: 'string', description: 'Checkpoint: finished worker task being reviewed.' },
-        review: { type: 'string', description: 'Checkpoint: evidence accepted, rejected and still uncertain for taskId.' },
-        seconds: { type: 'number', description: 'Wait up to 25 seconds for a progress change; default 20.' },
-        drain: { type: 'boolean', description: 'Stop: true lets workers finish and writes a final review; false requests cancellation. Default true.' }
+        review: { type: 'string', description: 'Checkpoint: evidence accepted, rejected, uncertain for taskId.' },
+        seconds: { type: 'number', description: 'Wait up to 25s for progress; default 20.' },
+        drain: { type: 'boolean', description: 'Stop: true lets workers finish and writes a final review; false cancels. Default true.' }
       },
       required: ['action'], additionalProperties: false
     },

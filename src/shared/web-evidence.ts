@@ -1,6 +1,9 @@
 // Provider tools sometimes return failures as successful text. Keep these out of citations
 // without mistaking an article that discusses HTTP errors or CAPTCHAs for a blocked page.
+import { verificationRead } from './browser-verification.ts'
+
 export function webReadProblem(text: string): string | null {
+  if (verificationRead(text)) return 'The destination requires manual browser verification.'
   const head = text.trim().slice(0, 1200)
   if (!head) return 'The reader returned no content.'
   if (/^(?:#\s*)?(?:Just a moment|Access denied|Attention Required|403 Forbidden|404 Not Found|Too Many Requests|Verify (?:you are|that you are) human)/i.test(head)

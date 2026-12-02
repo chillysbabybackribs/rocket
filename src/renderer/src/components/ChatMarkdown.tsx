@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Check, TriangleAlert } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { pageKey } from '../../../shared/sources.ts'
 import { chatUrlTransform, remarkFileLinks } from '../chat-links.ts'
 import { openChatLink } from '../store.ts'
@@ -18,14 +18,13 @@ const parsed = new Map<string, ReactElement>()
 const linksIn = new Map<string, Components>()
 
 /**
- * Whether the turn opened a cited page, as a mark after the link: a tick, or a warning for a
- * page the model cited without reading. `marks` is by page key (shared/sources.ts); a link not
- * in it (a file, a page the record never saw) carries nothing.
+ * A tick after the link when the turn opened that page. Unopened citations carry no mark: a provider
+ * may have read a page without showing it, so no tick is not a claim that it was not read. `marks` is by page key (shared/sources.ts);
+ * a link not in it (a file, a page the record never saw) carries nothing.
  */
 function SourceMark({ opened }: { opened: boolean }) {
-  return opened
-    ? <span className="source-mark is-opened" title="Opened this turn"><Check size={11} aria-label="opened this turn" /></span>
-    : <span className="source-mark is-unopened" title="Not opened this turn: the model cited this page without reading it"><TriangleAlert size={11} aria-label="not opened this turn" /></span>
+  if (!opened) return null
+  return <span className="source-mark is-opened" title="Opened this turn"><Check size={11} aria-label="opened this turn" /></span>
 }
 
 function componentsFor(cwd: string | undefined, marks: Record<string, boolean> | undefined): Components {

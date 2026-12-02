@@ -1,6 +1,9 @@
 import {
-  app, BrowserWindow, dialog, ipcMain, MessageChannelMain, session, shell, utilityProcess, type UtilityProcess
+  app, BrowserWindow, dialog, ipcMain, MessageChannelMain, screen, session, shell, utilityProcess, type Display,
+  type UtilityProcess
 } from 'electron'
+import { popupEditContextMenu } from './edit-context-menu.ts'
+import { uploadImageToGoogleSearch } from './google-image-upload.ts'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
@@ -16,11 +19,12 @@ import { BrowserPane } from './browser-pane.ts'
 import { Overlays } from './overlays.ts'
 import type { OverlayCommand } from '../shared/overlays.ts'
 import { BROWSER_PARTITION } from './browser-url.ts'
-import { defaultCookieSource, detectCookieSources, importCookies } from './cookie-import.ts'
+import { defaultCookieSource, detectCookieSources, importCookies, persistCookies } from './cookie-import.ts'
 import { appendJournal } from '../host/journal.ts'
 import { uiTestProfile } from '../host/ui-test.ts'
 import { isolateUiTestNetwork } from './ui-test-network.ts'
 import { captureUiSnapshot } from './ui-snapshot.ts'
+import { setRemoteDebuggingPort } from './devtools-endpoint.ts'
 import { liveUiConnection } from './ui-connection.ts'
 
 // Electron's main process does three things and nothing else: it owns the window, it owns the
@@ -29,13 +33,21 @@ import { liveUiConnection } from './ui-connection.ts'
 
 // ROCKET_USER_DATA points the app at another profile folder, so a test run never touches real chats.
 const testProfile = uiTestProfile()
-if (process.env.ROCKET_USER_DATA) app.setPath('userData', process.env.ROCKET_USER_DATA)
-app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1')
-// Chromium takes a remote debugging port of 0 as a sign of automation and sets
-// navigator.webdriver in every page (content/child/runtime_features.cc), which login pages read as
-// a bot. So the free port is found here and passed by number; the live UI connection still reads
-// it from DevToolsActivePort.
-app.commandLine.appendSwitch('remote-debugging-port', String(await freeLoopbackPort()))
+// This copy shares rocketv1's app name, so without its own default it would open rocketv1's chats.
+app.setPath('userData', process.env.ROCKET_USER_DATA || join(app.getPath('appData'), 'Rocket-disposable'))
+// A launch that loses the lock must quit before binding a debugging port; otherwise it overwrites
+// DevToolsActivePort and liveUiConnection share the same debugging endpoint (ui-connection.ts).
+const ownsProfile = app.requestSingleInstanceLock()
+if (ownsProfile) {
+  app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1')
+  // Chromium takes a remote debugging port of 0 as a sign of automation and sets
+  // navigator.webdriver in every page (content/child/runtime_features.cc), which login pages read as
+  // a bot. So the free port is found here and passed by number; ui-connection confirms it via
+  // /json/version instead of trusting DevToolsActivePort alone.
+  const debuggingPort = await freeLoopbackPort()
+  setRemoteDebuggingPort(debuggingPort)
+  app.commandLine.appendSwitch('remote-debugging-port', String(debuggingPort))
+}
 function freeLoopbackPort(): Promise<number> {
   return new Promise((done, fail) => {
     const probe = createServer()
@@ -149,10 +161,26 @@ async function firstRunCookieImport(): Promise<void> {
   }
 }
 
+// The window opens maximized on the largest display (by usable area, the primary on a tie), which
+// on a laptop with a monitor attached is the monitor. Under native Wayland the compositor ignores
+// the position and places the window itself; scripts/electron-env.mjs runs the app on XWayland
+// so it is honoured. UI checks keep the fixed 1360x860 window their pictures are made at.
+function largestDisplay(): Display {
+  const primary = screen.getPrimaryDisplay()
+  const area = (display: Display) => display.workArea.width * display.workArea.height
+  return screen.getAllDisplays().reduce((best, each) => area(each) > area(best) ? each : best, primary)
+}
+
 function createWindow(): void {
+  const fill = !testProfile
+  // Centred on that display, so un-maximizing leaves the window there rather than at its corner.
+  const { workArea } = largestDisplay()
+  const width = fill ? Math.min(1360, workArea.width) : 1360
+  const height = fill ? Math.min(860, workArea.height) : 860
   window = new BrowserWindow({
-    width: 1360,
-    height: 860,
+    width,
+    height,
+    ...(fill ? { x: workArea.x + Math.round((workArea.width - width) / 2), y: workArea.y + Math.round((workArea.height - height) / 2) } : {}),
     minWidth: 880,
     minHeight: 560,
     frame: false,
@@ -167,10 +195,18 @@ function createWindow(): void {
     }
   })
   overlays = new Overlays(window)
-  browser = new BrowserPane(window, (message) => host?.postMessage(message), contents => overlays?.watchPage(contents))
+  browser = new BrowserPane(
+    window,
+    (message) => host?.postMessage(message),
+    contents => overlays?.watchPage(contents),
+    () => window?.webContents.send('rocket:browser-follow')
+  )
   browserAgent = new BrowserAgent(browser)
   screenCapture = new ScreenCapture(window, () => browser)
-  window.once('ready-to-show', () => window?.show())
+  window.once('ready-to-show', () => {
+    if (fill) window?.maximize()
+    window?.show()
+  })
   window.on('closed', () => {
     window = null
     browser = null
@@ -188,6 +224,15 @@ function createWindow(): void {
   })
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== window?.webContents.getURL()) event.preventDefault()
+  })
+  window.webContents.on('context-menu', (_event, params) => {
+    const shell = window
+    if (!shell) return
+    const openTab = (url: string) => browser?.handle(shell.webContents, { type: 'newTab', url })
+    popupEditContextMenu(shell, shell.webContents, params, [], {
+      openTab,
+      onSearch: (query) => openTab(`https://www.google.com/search?q=${encodeURIComponent(query)}`)
+    })
   })
 
   if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL)
@@ -249,6 +294,13 @@ ipcMain.handle('rocket:reveal-attachment', (event, path: string) => {
   if (event.sender !== window?.webContents || dirname(target) !== folder) throw new Error('Rocket can only reveal its own stored attachments.')
   shell.showItemInFolder(target)
 })
+ipcMain.handle('rocket:search-image-google', async (event, path: string, mimeType: string) => {
+  const folder = join(app.getPath('userData'), 'attachments')
+  const target = resolve(String(path))
+  if (event.sender !== window?.webContents || dirname(target) !== folder) throw new Error('Rocket can only search its own stored attachments.')
+  if (!/^image\/(png|jpeg|webp|gif)$/i.test(String(mimeType))) throw new Error('Only PNG, JPEG, WebP and GIF images can be searched on Google.')
+  return uploadImageToGoogleSearch(target, mimeType)
+})
 ipcMain.handle('rocket:capture-sources', (event) => {
   if (event.sender !== window?.webContents || !screenCapture) throw new Error('Capture is only available from Rocket\'s window.')
   return screenCapture.sources()
@@ -285,9 +337,8 @@ function openInWindow(target: { href: string; cwd: string } | null): void {
   window.webContents.send('rocket:open', target)
 }
 
-// A launch that loses the lock quits here and must start nothing: `ready` still fires on the
-// way out, and a second host in the same profile would fight the first over its files.
-if (!app.requestSingleInstanceLock()) {
+// The losing instance quits without starting a host or window; `ready` still fires on the way out.
+if (!ownsProfile) {
   app.quit()
 } else {
   app.on('second-instance', (_event, argv, cwd) => openInWindow(openTargetOf(argv, cwd)))
@@ -304,12 +355,25 @@ if (!app.requestSingleInstanceLock()) {
 app.on('window-all-closed', () => app.quit())
 
 app.on('before-quit', (event) => {
-  if (quitting || !host) return
-  // Let the host stop its provider processes before it goes; it exits on its own when done.
+  if (quitting) return
   quitting = true
   event.preventDefault()
+  // The browser's cookies are written to disk before the app goes, so a login made just before a
+  // quit survives it and session-only cookies are kept (cookie-import.ts).
+  let finished = false
+  const done = (): void => {
+    if (finished) return
+    finished = true
+    persistCookies(session.fromPartition(BROWSER_PARTITION))
+      .catch((error: unknown) => appendJournal(join(app.getPath('userData'), 'journal.jsonl'), {
+        at: Date.now(), source: 'main', severity: 'warn', kind: 'observation',
+        message: `Could not save the browser's cookies at quit: ${error instanceof Error ? error.message : String(error)}`
+      }))
+      .finally(() => app.quit())
+  }
   const child = host
-  const done = (): void => app.quit()
+  if (!child) return done()
+  // Let the host stop its provider processes before it goes; it exits on its own when done.
   child.once('exit', done)
   child.postMessage({ type: 'shutdown' })
   setTimeout(() => {

@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { overlay, test, expect, chatHistory } from './app'
+import { overlay, test, expect, openHistory } from './app'
 import { seedLongChat, type LongChat } from '../fixtures/long-chat'
 
 // The window's half of the long-chat benchmark: chats of real and larger sizes are written into
@@ -55,7 +55,7 @@ test('long chats open, switch and scroll within budget', async ({ rocket }) => {
   // scrolls to the top on every frame, as a reader would, until the last page is in.
   type Until = { newest: number } | { more: number } | 'first'
   const measure = async (act: { click: string; text: string } | 'top', until: Until): Promise<Phase> => {
-    const target = act !== 'top' && act.click.includes('menuitem') ? await overlay(page, 'menu') : page
+    const target = act !== 'top' && act.click.includes('option') ? await overlay(page, 'modal') : page
     return target.evaluate(async ({ act, until }) => {
     const actionDocument = window.document
     const shell = (window.opener as Window | null) ?? window
@@ -99,9 +99,8 @@ test('long chats open, switch and scroll within budget', async ({ rocket }) => {
   const shown = (): Promise<number> => page.locator('.pane').first().locator('.turn').count()
 
   const openFromHistory = async (title: string, newest: number): Promise<Phase> => {
-    await chatHistory(page).click()
-    await expect((await overlay(page, 'menu')).getByRole('menu', { name: 'Chat history' })).toBeVisible()
-    return await measure({ click: '[role="menuitem"]', text: title }, { newest })
+    await openHistory(page)
+    return await measure({ click: '[role="option"]', text: title }, { newest })
   }
 
   await openFromHistory('Short chat', small.turns)
@@ -129,10 +128,10 @@ test('long chats open, switch and scroll within budget', async ({ rocket }) => {
     if (chat === chats[0]) {
       // A page leaves finished tool output out; opening a step brings it.
       const newest = page.locator('.pane').first().locator('.turn').last()
-      await newest.locator('.activity-summary').click()
+      await newest.locator('.turn-head').getByRole('button').click()
       await newest.locator('.tool-line:not([disabled])').first().click()
       await expect(newest.locator('.tool-output').first()).toContainText('store.')
-      await newest.locator('.activity-summary').click()
+      await newest.locator('.turn-head').getByRole('button').click()
     }
     const switchBack = async (): Promise<Phase> => {
       await page.getByRole('tab').filter({ hasText: 'Short chat' }).click()

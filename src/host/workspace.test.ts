@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Chat } from '../shared/types.ts'
 import { Store } from './store.ts'
-import { memoryTools } from './tools/memory.ts'
 import { renderMap, workspaceContext } from './workspace.ts'
 
 test('a small project is mapped whole, one line per folder', () => {
@@ -34,13 +33,10 @@ test('a note saved by one provider reaches the others: at once in a going sessio
   chatIn(store, 'c2', '/no/such/folder')
   chatIn(store, 'c3', '/elsewhere')
   const context = workspaceContext(store)
-  const [remember] = memoryTools(store)
-  const save = async (args: Record<string, unknown>, chatId: string | null) =>
-    (await remember!.run(args, { provider: 'claude', chatId })).content.map((part) => (part.type === 'text' ? part.text : '')).join('')
 
   assert.equal(await context('c1', 'claude', true), null, 'nothing to say about an empty folder with no notes')
   assert.equal(await context('c1', 'codex', true), null)
-  assert.equal(await save({ note: 'Tests run with npm test.' }, 'c1'), 'Saved as m1.')
+  store.addNote({ cwd: '/no/such/folder', text: 'Tests run with npm test.', provider: 'claude', chatId: 'c1' })
 
   assert.equal(await context('c1', 'claude', false), null, 'the session that wrote a note is not told it back')
   assert.match((await context('c1', 'codex', false))!, /m1: Tests run with npm test\./)
@@ -48,7 +44,7 @@ test('a note saved by one provider reaches the others: at once in a going sessio
   assert.match((await context('c2', 'cursor', true))!, /m1: Tests run with npm test\./)
   assert.equal(await context('c3', 'cursor', true), null, 'notes belong to their folder')
 
-  assert.equal(await save({ note: 'Tests run with npm run check.', replaces: 'm1' }, 'c2'), 'Removed m1. Saved as m2.')
+  store.removeNote('/no/such/folder', 1)
+  store.addNote({ cwd: '/no/such/folder', text: 'Tests run with npm run check.', provider: 'claude', chatId: 'c2' })
   assert.deepEqual(store.notes('/no/such/folder').map((note) => note.text), ['Tests run with npm run check.'])
-  assert.match(await save({ note: 'x' }, null), /could not tell which chat/)
 })

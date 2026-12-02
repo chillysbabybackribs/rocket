@@ -1,0 +1,18 @@
+{
+  "concurrency": 2,
+  "steps": [
+    {
+      "id": "pages",
+      "operation": {
+        "kind": "reads",
+        "urls": [
+          "https://example.com/",
+          "https://example.com/about"
+        ],
+        "concurrency": 2,
+        "focus": "all",
+        "max": 6000
+      }
+    }
+  ]
+}

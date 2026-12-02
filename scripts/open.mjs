@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { electronEnv } from './electron-env.mjs'
+import { electronEnv, electronPlatformArgs } from './electron-env.mjs'
 import { ensureElectronSandbox } from './electron-sandbox.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -26,5 +26,5 @@ const href = /^(https?|file):/i.test(target) ? target : resolve(process.cwd(), t
 const electron = join(root, 'node_modules', '.bin', 'electron')
 const env = electronEnv()
 ensureElectronSandbox(env)
-const child = spawn(electron, [root, href], { cwd: root, env, stdio: 'inherit', detached: true })
+const child = spawn(electron, [...electronPlatformArgs(env), root, href], { cwd: root, env, stdio: 'inherit', detached: true })
 child.unref()

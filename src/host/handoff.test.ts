@@ -128,6 +128,8 @@ test('a history too long to fit even cut down keeps the newest turns and says ho
   assert.match(handoff.text, /answer 999 /)
   assert.match(handoff.text, /The \d+ turns before these are left out/)
   assert.equal(handoff.turns, handoff.messages.filter((message) => message.role === 'user').length)
+  assert.doesNotMatch(handoff.text, /ask the user/)
+  assert.match(buildHandoff(turns, undefined, null, () => null, 'chat-1')!.text, /read them with chat_history \(chat "chat-1"\)/)
 })
 
 test('a picture another provider made is named with the path of Rocket\'s copy and its prompt', () => {

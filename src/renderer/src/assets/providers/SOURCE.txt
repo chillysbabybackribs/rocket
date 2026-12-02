@@ -1,0 +1,9 @@
+The provider logos here are the colour marks from LobeHub Icons, @lobehub/icons-static-svg 1.95.1
+(MIT, https://github.com/lobehub/lobe-icons), fetched 2026-10-20 from
+https://unpkg.com/@lobehub/icons-static-svg@1.95.1/icons/: claude-color.svg, codex-color.svg,
+cursor.svg and antigravity-color.svg. Only the title and the 1em size were removed; Cursor's
+currentColor fill was set to #EDEDED for Rocket's dark ground. The marks themselves are the
+trademarks of Anthropic, OpenAI, Anysphere and Google, used here only to name their CLIs.
+
+codex-mark.svg reuses the Codex foreground path above without its white app tile,
+with a monochrome fill for the transcript header.

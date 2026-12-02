@@ -121,18 +121,23 @@ async function surface(kind) {
 }
 
 async function snapshot() {
-  const { port, secret } = JSON.parse(await readFile(join(profile, 'tool-channel.json'), 'utf8'))
-  const response = await fetch(`http://127.0.0.1:${port}/mcp/${secret}/codex/shared`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'rocket_ui_snapshot', arguments: {} } })
-  })
-  const { result, error } = await response.json()
-  if (error || result?.isError) throw new Error(error?.message ?? result?.content?.[0]?.text ?? 'The isolated UI capture failed.')
-  return { metadata: JSON.parse(result.content[0].text), content: result.content.slice(1) }
+  const capture = await application.evaluate(async (root) => {
+    const { createRequire } = await import('node:module')
+    const { join } = await import('node:path')
+    const { BrowserWindow } = require('electron')
+    const { captureUiSnapshot } = createRequire(join(root, 'package.json'))('./out/main/ui-snapshot.js')
+    return captureUiSnapshot(BrowserWindow.getAllWindows()[0])
+  }, appRoot)
+  const content = capture.images.flatMap((image) => [
+    { type: 'text', text: image.label },
+    { type: 'image', data: image.base64, mimeType: image.mimeType }
+  ])
+  const { images: _images, ...metadata } = capture
+  return { metadata, content }
 }
 
-const LOCATORS = new Set(['getByRole', 'getByText', 'getByLabel', 'getByPlaceholder', 'getByTestId', 'locator', 'filter', 'nth', 'first', 'last'])
-const ACTIONS = new Set(['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'hover', 'check', 'uncheck', 'selectOption', 'scrollIntoViewIfNeeded', 'waitFor', 'count', 'isVisible', 'isEnabled', 'textContent', 'innerText', 'inputValue', 'getAttribute', 'boundingBox'])
+const LOCATORS = new Set(['getByRole', 'getByText', 'getByLabel', 'getByPlaceholder', 'getByTestId', 'getByTitle', 'locator', 'filter', 'nth', 'first', 'last'])
+const ACTIONS = new Set(['click', 'dblclick', 'fill', 'press', 'pressSequentially', 'hover', 'check', 'uncheck', 'selectOption', 'scrollIntoViewIfNeeded', 'waitFor', 'count', 'isVisible', 'isEnabled', 'textContent', 'innerText', 'allTextContents', 'allInnerTexts', 'inputValue', 'getAttribute', 'boundingBox'])
 async function operate(op, captures) {
   switch (op.type) {
     case 'surface': await surface(op.surface); return null

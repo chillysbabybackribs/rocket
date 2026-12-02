@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { ArrowLeft, ArrowRight, Lock, RotateCw, Search, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ChevronsDown, Home, Lock, RotateCw, Search, Settings2, X } from 'lucide-react'
 import type { BrowserState, BrowserTab, Suggestion } from '../../../shared/types.ts'
+import { onBrowserWheel, resetBrowserZoom, setBrowserZoomLevel } from '../browser-page-zoom.ts'
+import { wheelZoomGesture } from '../../../shared/zoom.ts'
 import { setReadingSpeed, useApp } from '../store.ts'
+import { act } from '../app-map.ts'
 import { BrowserTabs } from './BrowserTabs.tsx'
 import { ReadingControl, type ReadingActions } from './ReadingControl.tsx'
+import { AddressSlot, StripSlot } from './SidePanel.tsx'
 
-// The UI's half of the embedded browser: the tab strip, a toolbar, and an empty box whose
+// The UI's half of the embedded browser: the tab strip (shown in the side panel's strip), a toolbar, and an empty box whose
 // position is reported to main, which lays the active tab's page (a native view) exactly over
 // it. Nothing in the UI may be drawn across that box, because the native view always paints on
 // top; the address field's dropdown is therefore drawn by main too, in a view above the page.
 
 const send = window.rocket.browser.send
-const EMPTY: BrowserState = { tabs: [], activeId: null, readingSpeed: 1 }
+const EMPTY: BrowserState = { tabs: [], activeId: null, readingSpeed: 1, browserZoom: 1 }
 const READING: ReadingActions = {
   flip: () => send({ type: 'reading', action: 'flip' }),
   toggle: () => send({ type: 'reading', action: 'toggle' }),
@@ -192,8 +196,45 @@ function AddressField({ tab }: { tab: BrowserTab | null }) {
           <span className="address-label">{url ? rest.label : 'Search or enter website name'}</span>
         </div>
       )}
-      <span className={`address-progress${tab?.loading ? ' is-loading' : ''}`} />
     </form>
+  )
+}
+
+function isRocketHome(url: string | undefined): boolean {
+  // BrowserPane.snapshot deliberately sends Home with an empty address.
+  if (url === '') return true
+  if (!url) return false
+  try {
+    const page = new URL(url)
+    const home = new URL('newtab.html', window.location.href)
+    return page.origin === home.origin && page.pathname === home.pathname
+  } catch {
+    return false
+  }
+}
+
+function BrowserNav({ tab }: { tab: BrowserTab | null }) {
+  const home = isRocketHome(tab?.url)
+  return (
+    <div className="browser-nav">
+      <button type="button" className="icon-button" aria-label="Back" disabled={!tab?.canGoBack} onClick={() => send({ type: 'back' })}>
+        <ArrowLeft size={15} />
+      </button>
+      <button type="button" className="icon-button" aria-label="Forward" disabled={!tab?.canGoForward} onClick={() => send({ type: 'forward' })}>
+        <ArrowRight size={15} />
+      </button>
+      <button
+        type="button"
+        className="icon-button"
+        aria-label={home ? 'Reload unavailable on Home' : tab?.loading ? 'Stop loading' : 'Reload'}
+        title={home ? 'Home does not need to be refreshed' : undefined}
+        disabled={!tab || home}
+        onClick={() => send({ type: tab?.loading && !home ? 'stop' : 'reload' })}
+      >
+        {tab?.loading && !home ? <X size={15} /> : <RotateCw size={14} />}
+      </button>
+      <button type="button" className="icon-button" aria-label="Home" title="Home" onClick={() => void act('browser.home')}><Home size={15} /></button>
+    </div>
   )
 }
 
@@ -201,6 +242,7 @@ export function BrowserPanel() {
   const [state, setState] = useState(EMPTY)
   const stage = useRef<HTMLDivElement>(null)
   const active = state.tabs.find((tab) => tab.id === state.activeId) ?? null
+  const splitMate = active?.splitId ? state.tabs.find((tab) => tab.id === active.splitId) : null
   const readingSpeed = useApp((app) => app.readingSpeed)
 
   useEffect(() => {
@@ -209,30 +251,98 @@ export function BrowserPanel() {
     const off = window.rocket.browser.onState((next) => {
       setState(next)
       setReadingSpeed(next.readingSpeed, true)
+      setBrowserZoomLevel(next.browserZoom)
     })
+    const offPageWheel = window.rocket.browser.onPageWheel((wheel) => {
+      onBrowserWheel(wheel.deltaY, wheel.deltaMode, wheel.x, wheel.y)
+    })
+    const offZoomReset = window.rocket.browser.onZoomReset(({ x, y }) => resetBrowserZoom(x, y))
     send({ type: 'sync' })
-    return off
+    return () => {
+      off()
+      offPageWheel()
+      offZoomReset()
+    }
   }, [])
 
-  // Overlays are native siblings. Only actual panel layout changes affect the page.
+  useEffect(() => {
+    const side = stage.current?.closest<HTMLElement>('.side')
+    const accent = state.appearance?.accent
+    const theme = state.appearance?.theme
+    if (!side || !accent || !theme) return
+    const media = matchMedia('(prefers-color-scheme: light)')
+    const apply = () => {
+      side.dataset.browserTheme = theme === 'light' || (theme === 'system' && media.matches) ? 'light' : 'dark'
+      side.style.setProperty('--browser-accent', accent)
+    }
+    apply()
+    media.addEventListener('change', apply)
+    return () => { media.removeEventListener('change', apply); delete side.dataset.browserTheme; side.style.removeProperty('--browser-accent') }
+  }, [state.appearance?.accent, state.appearance?.theme])
+
+  // Alt or Ctrl + wheel over the address row, tab strip or toolbar zooms the page (the native view covers the stage).
+  useEffect(() => {
+    const root = stage.current?.closest('.side')
+    if (!root) return
+    const listener = (event: Event): void => {
+      if (!(event instanceof WheelEvent)) return
+      if (!wheelZoomGesture(event)) return
+      const box = stage.current?.getBoundingClientRect()
+      if (!box) return
+      event.preventDefault()
+      onBrowserWheel(event.deltaY, event.deltaMode, event.clientX - box.left, event.clientY - box.top)
+    }
+    root.addEventListener('wheel', listener, { passive: false })
+    return () => root.removeEventListener('wheel', listener)
+  }, [])
+
+  // Native views need x/y as well as size. ResizeObserver misses horizontal moves when only
+  // siblings (east chat, dividers) change, so shell layout changes re-report after paint too.
+  const shellLayout = useApp((state) => [
+    state.browserOpen,
+    state.libraryOpen,
+    state.toolsOpen,
+    state.artifact !== null,
+    state.browserWidth,
+    state.eastWidth,
+    state.panes.map((pane) => pane.column ?? 'main').join(',')
+  ].join('\0'))
+
   useEffect(() => {
     const element = stage.current
     if (!element) return
     const report = (): void => {
       const box = element.getBoundingClientRect()
+      if (!(box.width >= 2) || !(box.height >= 2)) return
       send({ type: 'setBounds', bounds: { x: box.left, y: box.top, width: box.width, height: box.height } })
     }
-    const observer = new ResizeObserver(report)
+    const afterLayout = (): void => {
+      report()
+      requestAnimationFrame(report)
+    }
+    const observer = new ResizeObserver(afterLayout)
     observer.observe(element)
-    window.addEventListener('resize', report)
-    report()
+    window.addEventListener('resize', afterLayout)
+    afterLayout()
     return () => {
       observer.disconnect()
-      window.removeEventListener('resize', report)
+      window.removeEventListener('resize', afterLayout)
       send({ type: 'setBounds', bounds: null })
       send({ type: 'chromeFocus', focused: false })
     }
   }, [])
+
+  useEffect(() => {
+    const element = stage.current
+    if (!element) return
+    const report = (): void => {
+      const box = element.getBoundingClientRect()
+      if (!(box.width >= 2) || !(box.height >= 2)) return
+      send({ type: 'setBounds', bounds: { x: box.left, y: box.top, width: box.width, height: box.height } })
+    }
+    const id = requestAnimationFrame(() => requestAnimationFrame(report))
+    return () => cancelAnimationFrame(id)
+  }, [shellLayout])
 
   return (
     <section
@@ -243,32 +353,39 @@ export function BrowserPanel() {
         if (!event.currentTarget.contains(event.relatedTarget)) send({ type: 'chromeFocus', focused: false })
       }}
     >
-      <BrowserTabs tabs={state.tabs} activeId={state.activeId} />
-      <div className="browser-frame">
-        <div className={`browser-bar${active?.reading ? ' is-reading' : ''}`}>
-          <div className="browser-nav">
-            <button type="button" className="icon-button" aria-label="Back" disabled={!active?.canGoBack} onClick={() => send({ type: 'back' })}>
-              <ArrowLeft size={15} />
-            </button>
-            <button type="button" className="icon-button" aria-label="Forward" disabled={!active?.canGoForward} onClick={() => send({ type: 'forward' })}>
-              <ArrowRight size={15} />
-            </button>
+      <AddressSlot>
+        <div className="browser-address-row">
+          <div className="browser-address-cluster">
+            <BrowserNav tab={active} />
+            <AddressField tab={active} />
+          </div>
+          <div className="browser-keys">
+            <button type="button" className="icon-button" aria-label="Customize browser" title="Customize browser" onClick={() => void act('browser.customize')}><Settings2 size={16} /></button>
             <button
               type="button"
-              className="icon-button"
-              aria-label={active?.loading ? 'Stop loading' : 'Reload'}
+              className={`icon-button${active?.reading ? ' is-on' : ''}`}
+              aria-label="Read hands-free"
+              aria-pressed={!!active?.reading}
+              title="Read hands-free (Alt+S)"
               disabled={!active?.url}
-              onClick={() => send({ type: active?.loading ? 'stop' : 'reload' })}
+              onClick={READING.flip}
             >
-              {active?.loading ? <X size={15} /> : <RotateCw size={14} />}
+              <ChevronsDown size={16} />
             </button>
           </div>
-          <AddressField tab={active} />
+        </div>
+      </AddressSlot>
+      <StripSlot><BrowserTabs tabs={state.tabs} activeId={state.activeId} /></StripSlot>
+      {active?.reading && (
+        <div className="browser-bar is-reading">
+          {/* At rest the control is the toolbar's key; while reading it opens into its pill here. */}
           <div className="browser-tools">
-            <ReadingControl reading={active?.reading ?? null} speed={readingSpeed} disabled={!active?.url} actions={READING} />
+            <ReadingControl reading={active.reading} speed={readingSpeed} actions={READING} />
           </div>
         </div>
-        <div className="browser-stage" ref={stage} />
+      )}
+      <div className={`browser-stage${splitMate ? ' is-split' : ''}`} ref={stage}>
+        {splitMate && <div className="browser-split-gap" aria-hidden="true" />}
       </div>
     </section>
   )

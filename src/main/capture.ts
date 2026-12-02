@@ -6,7 +6,7 @@ import type { CaptureRequest, CaptureResult, CaptureSource } from '../shared/typ
 import type { BrowserPane } from './browser-pane.ts'
 import { captureName, selectionToPixels, type Rect } from './capture-geometry.ts'
 
-// Screen capture for the composer's camera (docs/mockups/screen-capture.html). Windows and
+// Screen capture for the composer's + menu (docs/mockups/screen-capture.html). Windows and
 // screens come from desktopCapturer, which on X11 lists every window and screen and returns a
 // window at its own size when the thumbnail asked for is at least that big (checked on this
 // machine, Electron 44, 2026-10-06). Rocket finds itself in that list by getMediaSourceId(), so a

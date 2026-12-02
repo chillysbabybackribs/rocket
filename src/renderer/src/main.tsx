@@ -8,7 +8,7 @@ import { call } from './host.ts'
 import { start } from './store.ts'
 import { warmOverlays } from './components/NativeOverlay.tsx'
 
-// Main runs the app map's dispatcher here for the host's rocket_ui_where / go / act tools.
+// Main runs the app map's dispatcher here for host uiMap requests.
 window.rocketMap = rocketMap
 
 // A page error that nobody sees is lost; the host's journal keeps it for rocket_diagnostics.

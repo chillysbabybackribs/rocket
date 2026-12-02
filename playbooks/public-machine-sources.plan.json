@@ -1,0 +1,13 @@
+{
+  "concurrency": 4,
+  "steps": [
+    {
+      "id": "robots",
+      "operation": { "kind": "http", "url": "https://developer.mozilla.org/robots.txt" }
+    },
+    {
+      "id": "sitemap",
+      "operation": { "kind": "http", "url": "https://developer.mozilla.org/sitemap.xml" }
+    }
+  ]
+}

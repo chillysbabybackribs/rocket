@@ -6,7 +6,9 @@ test('full app restart preserves completed chats, chosen model and browser tabs'
   let page = rocket.page
   await page.locator('.composer-folder').click()
   await page.locator('.picker-trigger').click()
-  await (await overlay(page, 'menu')).getByRole('menu', { name: 'Claude models' }).getByRole('menuitemradio').filter({ hasText: 'UI alternate' }).click()
+  const menu = await overlay(page, 'menu')
+  await menu.getByRole('tab', { name: 'Claude', exact: true }).click()
+  await menu.getByRole('group', { name: 'Claude models' }).getByRole('button').filter({ hasText: 'UI alternate' }).click()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('UI check: stream')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page.locator('.prose')).toHaveText('Streaming from claude.')

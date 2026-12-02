@@ -35,7 +35,14 @@ export type CookieSource = {
   keyringApp?: string
 }
 
-export type ImportResult = { imported: number; skipped: number }
+export type ImportResult = {
+  imported: number
+  skipped: number
+  /** Partitioned cookies cannot be imported faithfully through Electron's cookie API. */
+  partitionSkipped?: number
+  /** Chromium only: secret-tool lookup failed and the fixed "peanuts" key was used. */
+  keyringFallbackUsed?: boolean
+}
 
 type Candidate = Omit<CookieSource, 'cookiePath'> & { dir: string }
 
@@ -88,10 +95,22 @@ export function defaultCookieSource(sources: CookieSource[]): CookieSource | nul
 
 /** Read a browser's cookies and write them into the given session. `host`, if set, limits to one site. */
 export async function importCookies(session: Session, source: CookieSource, host?: string): Promise<ImportResult> {
-  const rows = source.family === 'firefox' ? readFirefox(source) : readChromium(source)
+  let rows: RawCookie[]
+  let decryptSkipped = 0
+  let partitionSkipped = 0
+  let keyringFallbackUsed: boolean | undefined
+  if (source.family === 'firefox') {
+    rows = readFirefox(source)
+  } else {
+    const chromium = readChromium(source)
+    rows = chromium.cookies
+    decryptSkipped = chromium.decryptSkipped
+    partitionSkipped = chromium.partitionSkipped
+    keyringFallbackUsed = chromium.keyringFallbackUsed
+  }
   const wanted = host ? rows.filter((r) => hostMatches(r.host, host)) : rows
   let imported = 0
-  let skipped = 0
+  let skipped = decryptSkipped
   for (const cookie of wanted) {
     try {
       await session.cookies.set(toElectronCookie(cookie))
@@ -101,7 +120,12 @@ export async function importCookies(session: Session, source: CookieSource, host
       skipped++
     }
   }
-  return { imported, skipped }
+  return {
+    imported,
+    skipped,
+    partitionSkipped,
+    ...(keyringFallbackUsed ? { keyringFallbackUsed: true } : {})
+  }
 }
 
 export type RawCookie = {
@@ -117,24 +141,30 @@ export type RawCookie = {
   sameSite: number
 }
 
-function readChromium(source: CookieSource): RawCookie[] {
-  const key = chromiumKey(source.keyringApp ?? 'chrome')
+function readChromium(source: CookieSource): {
+  cookies: RawCookie[]
+  decryptSkipped: number
+  partitionSkipped: number
+  keyringFallbackUsed: boolean
+} {
+  const { key, keyringFallbackUsed } = chromiumKey(source.keyringApp ?? 'chrome')
   const copy = copyLocked(source.cookiePath)
   try {
     const db = new DatabaseSync(copy, { readOnly: true })
-    const stmt = db.prepare(
-      'select host_key, name, encrypted_value, value, path, expires_utc, is_secure, is_httponly, samesite from cookies'
-    )
-    // expires_utc is microseconds since 1601, which overflows a JS double; read integers as BigInt.
-    stmt.setReadBigInts(true)
-    const rows = stmt.all() as Array<Record<string, unknown>>
-    db.close()
+    let selected: ReturnType<typeof unpartitionedChromiumRows>
+    try { selected = unpartitionedChromiumRows(db) } finally { db.close() }
+    const { rows, partitionSkipped } = selected
     const out: RawCookie[] = []
+    let decryptSkipped = 0
     for (const r of rows) {
       const host = String(r.host_key ?? '')
       const name = String(r.name ?? '')
       if (!host || !name) continue
-      const value = decryptChromium(r.encrypted_value as Uint8Array | null, key) ?? String(r.value ?? '')
+      const value = resolveChromiumCookieValue(r.encrypted_value as Uint8Array | null, r.value, key)
+      if (value === null) {
+        decryptSkipped++
+        continue
+      }
       out.push({
         host,
         name,
@@ -146,10 +176,22 @@ function readChromium(source: CookieSource): RawCookie[] {
         sameSite: Number(r.samesite ?? -1n)
       })
     }
-    return out
+    return { cookies: out, decryptSkipped, partitionSkipped, keyringFallbackUsed }
   } finally {
     rmSync(copy, { recursive: true, force: true })
   }
+}
+
+// Electron 44's cookies.set has no partition key. Flattening these rows can overwrite an
+// unrelated cookie with the same name/domain/path. Let the site establish them inside Rocket.
+export function unpartitionedChromiumRows(db: DatabaseSync): { rows: Array<Record<string, unknown>>; partitionSkipped: number } {
+  const partitioned = db.prepare('pragma table_info(cookies)').all().some(row => row.name === 'top_frame_site_key')
+  const stmt = db.prepare('select host_key, name, encrypted_value, value, path, expires_utc, is_secure, is_httponly, samesite'
+    + (partitioned ? ', top_frame_site_key' : '') + ' from cookies')
+  stmt.setReadBigInts(true)
+  const all = stmt.all()
+  const rows = all.filter(row => !row.top_frame_site_key)
+  return { rows, partitionSkipped: all.length - rows.length }
 }
 
 function readFirefox(source: CookieSource): RawCookie[] {
@@ -184,19 +226,38 @@ function readFirefox(source: CookieSource): RawCookie[] {
 
 // ── Chromium decryption ───────────────────────────────────────────────
 
-function chromiumKey(app: string): Buffer {
-  let password = 'peanuts'
+/** Safe Storage password from the OS keyring, or the legacy default when lookup fails. */
+export function lookupChromiumKeyringPassword(app: string): { password: string; keyringFallbackUsed: boolean } {
   try {
-    password = execFileSync(
+    const password = execFileSync(
       'secret-tool',
       ['lookup', 'xdg:schema', 'chrome_libsecret_os_crypt_password_v2', 'application', app],
       { encoding: 'utf8' }
     )
     // secret-tool returns the secret with no trailing newline; use it verbatim.
+    return { password, keyringFallbackUsed: false }
   } catch {
     // No keyring entry (or it is locked): only v10 "peanuts" values will decrypt.
+    return { password: 'peanuts', keyringFallbackUsed: true }
   }
-  return deriveChromiumKey(password)
+}
+
+function chromiumKey(app: string): { key: Buffer; keyringFallbackUsed: boolean } {
+  const { password, keyringFallbackUsed } = lookupChromiumKeyringPassword(app)
+  return { key: deriveChromiumKey(password), keyringFallbackUsed }
+}
+
+/** Plaintext from Chromium's encrypted blob, else the legacy value column, else skip the cookie. */
+export function resolveChromiumCookieValue(
+  encrypted: Uint8Array | null,
+  plaintextColumn: unknown,
+  key: Buffer
+): string | null {
+  const decrypted = decryptChromium(encrypted, key)
+  if (decrypted !== null) return decrypted
+  const plain = String(plaintextColumn ?? '')
+  if (plain) return plain
+  return null
 }
 
 /** The AES key Chromium derives from a Safe Storage password on Linux/macOS. */
@@ -251,6 +312,45 @@ export function toElectronCookie(cookie: RawCookie): Electron.CookiesSetDetails 
   // A zero expiry is a session cookie: leave expirationDate unset so it is treated as one.
   if (cookie.expires > 0) details.expirationDate = cookie.expires
   return details
+}
+
+/** How long a session-only cookie lives once Rocket has quit: long enough that a restart keeps the login. */
+export const SESSION_COOKIE_DAYS = 30
+
+/**
+ * Electron drops session cookies (no expiry) when the app quits, so a site that signs the user in
+ * with one is signed out on the next launch. Rewrite such a cookie with an expiry so the store
+ * keeps it. The cookie's own attributes are kept as they are.
+ */
+export function keepSessionCookie(cookie: Electron.Cookie, now = Date.now()): Electron.CookiesSetDetails {
+  const domain = cookie.domain ?? ''
+  const domainCookie = domain.startsWith('.')
+  const bareHost = domain.replace(/^\./, '')
+  const details: Electron.CookiesSetDetails = {
+    url: `${cookie.secure ? 'https' : 'http'}://${bareHost}${cookie.path}`,
+    name: cookie.name,
+    value: cookie.value,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly,
+    sameSite: cookie.sameSite,
+    expirationDate: now / 1000 + SESSION_COOKIE_DAYS * 86_400
+  }
+  if (domainCookie) details.domain = domain
+  return details
+}
+
+/**
+ * Run at quit. Chromium writes cookie changes only every 30 seconds, so a login made just before
+ * quitting could be lost; this rewrites the session cookies as persistent ones and flushes the store.
+ */
+export async function persistCookies(session: Session, now = Date.now()): Promise<void> {
+  const cookies = await session.cookies.get({ session: true })
+  for (const cookie of cookies) {
+    // A cookie the store refuses stays a session cookie; the others are still kept.
+    await session.cookies.set(keepSessionCookie(cookie, now)).catch(() => {})
+  }
+  await session.cookies.flushStore()
 }
 
 export function mapSameSite(code: number, secure: boolean): Electron.CookiesSetDetails['sameSite'] {

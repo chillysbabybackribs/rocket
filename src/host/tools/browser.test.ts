@@ -1,68 +1,62 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { homedir } from 'node:os'
-import type { AgentTab, BrowserAgentOp, BrowserDownload } from '../../shared/types.ts'
-import { browserContext, browserTools, describeDownload, savePath, BROWSER_RESEARCH_GUIDE } from './browser.ts'
+import type { AgentTab, BrowserAgentOp } from '../../shared/types.ts'
+import { browserContext, browserTools, fanOut } from './browser.ts'
+import { RESEARCH_GUIDE } from './research.ts'
+import { verificationNotice } from '../../shared/browser-verification.ts'
 
-test('closing tabs never marks, loads or inspects a page as a side effect', async () => {
-  const asked: BrowserAgentOp[] = []
-  const run = browserTools({ request: async op => {
-    asked.push(op)
-    if (op.op === 'tabs') return [{ id: 't1' }, { id: 't2' }]
-    if (op.op === 'close') return null
-    throw new Error(`Unexpected page operation: ${op.op}`)
-  } }, '/tmp/unused').find(tool => tool.name === 'browser_run')!
-  const result = await run.run({ code: 'for (const t of await browser.tabs()) await browser.tab(t.id).close(); return await browser.tabs()' }, { provider: 'codex', chatId: 'close-test' })
-  assert.equal(result.isError, false)
-  assert.deepEqual(asked.map(op => op.op), ['tabs', 'close', 'close', 'tabs'])
+test('batch verification keeps its tab, closes completed tabs, and credits only real content', async () => {
+  const closed: string[] = []
+  const opened: string[] = []
+  let next = 0
+  let verified = false
+  const read = browserTools({ request: async op => {
+    if (op.op === 'open') return { id: `t${++next}` }
+    if (op.op === 'close') { closed.push(op.tab!); return null }
+    if (op.op === 'read') {
+      if (op.tab === 't1' && !verified) return verificationNotice('t1', 'https://example.org/account')
+      return `# Account\nhttps://example.org/${op.tab} · tab ${op.tab}\nAccount content.`
+    }
+    return null
+  } }, '/tmp/unused', () => null, (_, url) => opened.push(url)).find(tool => tool.name === 'browser_read')!
+  const context = { provider: 'codex' as const, chatId: 'verification' }
+  const blocked = await read.run({ urls: ['https://example.org/account', 'https://example.org/news'] }, context)
+  assert.equal(blocked.isError, true)
+  assert.match(JSON.stringify(blocked), /BROWSER_VERIFICATION_REQUIRED/)
+  assert.deepEqual(closed, ['t2'])
+  assert.deepEqual(opened, ['https://example.org/t2'])
+  verified = true
+  assert.ok(!(await read.run({ tab: 't1' }, context)).isError)
+  assert.deepEqual(opened, ['https://example.org/t2', 'https://example.org/t1'])
 })
 
 const sampleTabs: AgentTab[] = [{
-  id: 't1', url: 'https://example.com/doc', title: 'Doc', active: true, loading: false, agent: true
+  id: 't1', url: 'https://example.com/doc', title: 'Doc', active: true, loading: false, agent: true, dialog: null
 }]
 
-test('browser context names the open tabs to a new session, then only when they change', async () => {
+test('browser context supplies current tabs on every turn including resumed sessions', async () => {
   let tabs = sampleTabs
   const context = browserContext({ request: async () => tabs })
   const first = await context('chat-1', 'codex', true)
   assert.match(first!, /<browser>[\s\S]*example\.com/)
-  assert.equal(await context('chat-1', 'codex', false), null)
+  assert.match(await context('chat-1', 'codex', false), /example\.com/)
   assert.match((await context('chat-1', 'claude', true))!, /example\.com/, 'each provider session is told for itself')
   tabs = [...sampleTabs, { ...sampleTabs[0]!, id: 't2', url: 'https://example.org/', active: false }]
   assert.match((await context('chat-1', 'codex', false))!, /example\.org/)
+  tabs = [{ ...sampleTabs[0]!, dialog: 'confirm: Proceed with demo?' }]
+  assert.match((await context('chat-1', 'codex', false))!, /\[JS dialog: confirm: Proceed with demo/)
 })
 
-test('browser context says nothing with no tabs open, and research guidance rides in the tool description only', async () => {
+test('browser context explicitly reports no tabs, and research guidance is on web_read not browser_read', async () => {
   const context = browserContext({ request: async () => [] as AgentTab[] })
-  assert.equal(await context('chat-2', 'codex', true), null)
-  const read = browserTools({ request: async () => null }, '/tmp/unused').find((tool) => tool.name === 'browser_read')!
-  assert.ok(read.description.includes(BROWSER_RESEARCH_GUIDE))
-})
-
-test('browser_download sends main an absolute saveTo, and reports where the file went', async () => {
-  const asked: BrowserAgentOp[] = []
-  const done: BrowserDownload = { id: 'd1', chat: 'chat-1', url: 'https://example.com/a.pdf', name: 'a.pdf', path: '/work/files/a.pdf', mime: 'application/pdf', size: 2048, received: 2048, state: 'completed', startedAt: 1 }
-  const download = browserTools({ request: async (op) => { asked.push(op); return done } }, '/tmp/unused', () => '/work').find((tool) => tool.name === 'browser_download')!
-  const result = await download.run({ url: 'https://example.com/a.pdf', saveTo: 'files/' }, { provider: 'claude', chatId: 'chat-1' })
-  assert.deepEqual(asked[0], { op: 'download', chat: 'chat-1', tab: null, url: 'https://example.com/a.pdf', target: null, saveTo: '/work/files/', timeout: 120_000 })
-  assert.equal(result.isError, false)
-  assert.match(result.content[0]!.type === 'text' ? result.content[0]!.text : '', /Downloaded a\.pdf \(2\.0 KB, application\/pdf\) to \/work\/files\/a\.pdf/)
-  const neither = await download.run({}, { provider: 'claude', chatId: 'chat-1' })
-  assert.equal(neither.isError, true)
-  const both = await download.run({ url: 'x', click: 'e1' }, { provider: 'claude', chatId: 'chat-1' })
-  assert.equal(both.isError, true)
-  assert.equal(asked.length, 1, 'a call with neither or both is refused before main is asked')
-})
-
-test('saveTo paths resolve from the chat folder or home, and downloads in flight say so', () => {
-  assert.equal(savePath('', '/work'), null)
-  assert.equal(savePath('/abs/file.zip', '/work'), '/abs/file.zip')
-  assert.equal(savePath('~/Desktop/', '/work'), `${homedir()}/Desktop/`)
-  assert.equal(savePath('out/report.pdf', '/work'), '/work/out/report.pdf')
-  assert.equal(savePath('out', null), `${homedir()}/out`)
-  const base: BrowserDownload = { id: 'd2', chat: 'c', url: 'https://example.com/big.iso', name: 'big.iso', path: '/d/big.iso', mime: '', size: 4 * 1024 * 1024, received: 1024 * 1024, state: 'progressing', startedAt: 1 }
-  assert.match(describeDownload(base, 120), /Still downloading after 120s: 1\.0 MB so far \(25% of 4\.0 MB\)\. It will be at \/d\/big\.iso/)
-  assert.match(describeDownload({ ...base, state: 'interrupted' }, 5), /was interrupted/)
+  assert.match(await context('chat-2', 'codex', true), /No browser tabs are open/)
+  const tools = browserTools({ request: async () => null }, '/tmp/unused')
+  const read = tools.find((tool) => tool.name === 'browser_read')!
+  const webRead = tools.find((tool) => tool.name === 'web_read')!
+  assert.ok(webRead.description.includes(RESEARCH_GUIDE))
+  assert.ok(!read.description.includes(RESEARCH_GUIDE))
+  assert.match(read.description, /prefer web_read/)
+  assert.equal(tools.some((tool) => tool.name === 'browser_run'), false)
 })
 
 test('the pages a chat asks the browser for are reported with the chat, and a read of the tab as it is reports nothing', async () => {
@@ -88,9 +82,75 @@ test('browser challenge and rejected navigation never earn evidence; tab-only re
   assert.deepEqual(opened, ['https://example.com/article'])
 })
 
+test('browser_save downloads an image URL or a page target and rejects ambiguous requests', async () => {
+  let received: BrowserAgentOp | null = null
+  const save = browserTools({ request: async (op) => {
+    received = op
+    return { id: 'd1', chat: 'save-test', url: 'https://cdn.example/image.jpg', name: 'image.jpg', path: '/tmp/image.jpg', mime: 'image/jpeg', size: 1234, received: 1234, state: 'completed', startedAt: 1 }
+  } }, '/tmp/unused').find(tool => tool.name === 'browser_save')!
+  const context = { provider: 'codex' as const, chatId: 'save-test' }
+  const result = await save.run({ url: 'https://cdn.example/image.jpg', tab: 't2' }, context)
+  assert.equal(result.isError, undefined)
+  assert.match(result.content[0]!.type === 'text' ? result.content[0]!.text : '', /Saved image\.jpg .* at \/tmp\/image\.jpg/)
+  const captured = received as unknown as Record<string, unknown> | null
+  assert.deepEqual(captured && { op: captured.op, tab: captured.tab, url: captured.url, target: captured.target, chat: captured.chat },
+    { op: 'download', tab: 't2', url: 'https://cdn.example/image.jpg', target: null, chat: 'save-test' })
+  const invalid = await save.run({ url: 'https://cdn.example/image.jpg', target: 'e1' }, context)
+  assert.equal(invalid.isError, true)
+  assert.match(JSON.stringify(invalid), /exactly one of url or target/)
+})
+
 test('network-only and controls-only inspections do not count as reading source content', async () => {
   const opened: string[] = []
   const read = browserTools({ request: async () => '# Page\nhttps://example.org/ · tab t2\nRequests and controls' }, '/tmp/unused', () => null, (_, url) => opened.push(url)).find(t => t.name === 'browser_read')!
   for (const focus of ['network', 'elements']) await read.run({ url: 'https://example.org/', focus }, { provider: 'cursor', chatId: 'c' })
   assert.deepEqual(opened, [])
+})
+
+test('urls are read side by side in background tabs, each closed, a failure kept to its own section', async () => {
+  const ops: string[] = []
+  let tab = 0
+  let running = 0
+  let peak = 0
+  const read = browserTools({
+    request: async (op) => {
+      ops.push(op.op)
+      if (op.op === 'open') { assert.equal(op.background, true); return { id: `t${++tab}` } }
+      if (op.op === 'read') {
+        running++
+        peak = Math.max(peak, running)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        running--
+        if (op.url!.includes('bad')) throw new Error('blocked')
+        return `# Page\n${op.url} · tab ${op.tab}\n\ntext`
+      }
+      return null
+    }
+  }, '/tmp/unused').find((tool) => tool.name === 'browser_read')!
+  const urls = ['https://a.com/1', 'https://bad.com/', 'https://a.com/3', 'https://a.com/4', 'https://a.com/5']
+  const result = await read.run({ urls }, { provider: 'claude', chatId: 'c' })
+  const text = result.content.map((part) => ('text' in part ? part.text : '')).join('')
+  assert.equal(text.split('\n\n---\n\n').length, 5)
+  assert.match(text, /# Unreadable: https:\/\/bad\.com\/\nblocked/)
+  assert.equal(ops.filter((op) => op === 'close').length, 5)
+  assert.ok(peak <= 4 && peak > 1, `ran ${peak} at once`)
+})
+
+test('fan-out keeps the items in order', async () => {
+  assert.deepEqual(await fanOut([30, 10, 20], 2, async (ms) => { await new Promise((r) => setTimeout(r, ms)); return ms }), [30, 10, 20])
+})
+
+
+test('browser snapshot distinguishes lookup failure from closed tabs and includes selection beyond list limit', async () => {
+  const failed = browserContext({ request: async () => { throw new Error('offline') } })
+  assert.match(await failed('c', 'codex', false), /could not be read/)
+  const tabs = Array.from({ length: 15 }, (_, i) => ({ ...sampleTabs[0]!, id: `t${i}`, active: i === 14 }))
+  const context = browserContext({ request: async () => tabs })
+  const snapshot = await context('c', 'claude', false)
+  assert.match(snapshot, /\* t14/)
+  assert.match(snapshot, /3 other tabs omitted/)
+  assert.match(snapshot, /only visible.*browser panel is open/)
+  tabs[14]!.active = false
+  tabs[3]!.active = true
+  assert.match(await context('c', 'cursor', false), /\* t3/)
 })

@@ -103,9 +103,10 @@ For each useful reference, capture:
 Choose a coherent direction rather than combining unrelated visual styles. Translate
 references into concrete decisions; "make it premium" or "make it like Linear" is insufficient.
 
-Save a screenshot of every reference you rely on (browser_screenshot returns the saved path)
-and report it with the reference. Rocket rejects a design whose screenshots do not exist, and
-the checker compares the finished work against those same screenshots.
+Report every reference you rely on by its URL (read with `browser_read` or `web_read`) and say
+which part of the page you studied; the checker compares the finished work against those
+references. Rocket has no screenshot tool, so cite a screenshot only when the user attached
+one or it already exists as a file.
 
 ### Find the concept
 
@@ -134,7 +135,7 @@ Include only sections relevant to this goal:
 **What I'll deliver** — the concrete outcome and scope, preserving the user's original intent.
 
 **Design** — for visual work, the concept (the one idea above), and two to five references you
-opened, each with its screenshot and what this design takes from it. Report them in goal_report's
+opened, each with its URL and what this design takes from it. Report them in goal_report's
 `design` field; Rocket shows them to the user and passes them to the worker and checker.
 
 **Done when** — observable outcomes paired with practical ways to check them. For visual work,
@@ -177,7 +178,7 @@ The browser remains independently toggleable.
 Concept: the goal reads like an issue being worked on live. The checklist is the hero, each line
 lighting up as the checker confirms it, with the conversation one glance away rather than repeated.
 References: Linear's issue detail view (properties block and sub-issue progress) and its activity
-feed (who did what, when), each with a saved screenshot. Rocket's own colors and components stay,
+feed (who did what, when), each with its URL. Rocket's own colors and components stay,
 since this is Rocket's interface.
 
 **Done when**

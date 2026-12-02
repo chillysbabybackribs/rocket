@@ -90,12 +90,8 @@
 .reading-stop { flex: none; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 50%; color: var(--text-3); }
 .reading-stop:hover { background: rgba(255, 255, 255, 0.1); color: var(--text); }
 
-/* While reading, both sides of the toolbar keep room for the pill, so the address field stays
-   centred; in a narrow browser the slider folds away and the speed keys and wheel still work. */
-.browser-frame { container: browser-bar / inline-size; }
-.browser-bar.is-reading { --bar-side: 228px; }
+/* In a narrow browser the reading slider folds away and the speed keys and wheel still work. */
 @container browser-bar (max-width: 600px) {
-  .browser-bar.is-reading { --bar-side: 120px; }
   .reading-slider { display: none; }
 }
 

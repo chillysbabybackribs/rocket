@@ -72,7 +72,8 @@ test('hands-free reading scrolls the page, follows the reader’s own scrolling 
     await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible()
     await key('Down', ['alt'])
     await expect(page.locator('.reading-speed')).toHaveText('1.1×')
-    await browser.getByRole('link', { name: 'Next page' }).click()
+    // Auto-scroll keeps the page moving; force the navigation without waiting for layout stability.
+    await browser.getByRole('link', { name: 'Next page' }).click({ force: true })
     await expect(browser).toHaveTitle('UI page one')
     await expect(page.getByRole('button', { name: 'Read hands-free', exact: true })).toBeVisible()
   })

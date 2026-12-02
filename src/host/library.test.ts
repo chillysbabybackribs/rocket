@@ -9,7 +9,6 @@ import { pdfBytes } from '../../tests/fixtures/pdf.ts'
 import { AttachmentStore } from './attachments.ts'
 import { Library } from './library.ts'
 import { Store } from './store.ts'
-import { libraryTools } from './tools/library.ts'
 
 async function setup(downloads: BrowserDownload[] = []) {
   const root = await mkdtemp(join(tmpdir(), 'rocket-library-'))
@@ -129,34 +128,7 @@ test('a turn’s finished downloads join the shelf with the site they came from'
   }
 })
 
-test('library_list lists with the panel’s filters, "this" chat included, and refuses unknown values', async () => {
-  const { root, library, chat, store, done } = await setup()
-  try {
-    chat('c1')
-    chat('c2')
-    for (const [name, chatId] of [['notes.md', 'c1'], ['data.json', 'c2'], ['photo.png', 'c1']] as const) {
-      const path = join(root, name)
-      await writeFile(path, name.endsWith('.png') ? Buffer.from([0x89, 0x50]) : 'text')
-      await library.add(path, 'opened', chatId)
-    }
-    const [tool] = libraryTools(library, store)
-    const text = async (args: Record<string, unknown>, chatId: string | null = 'c1') => {
-      const result = await tool!.run(args, { provider: 'claude', chatId })
-      return { error: result.isError === true, text: result.content.map((part) => (part.type === 'text' ? part.text : '')).join('') }
-    }
-    const mine = await text({ chat: 'this' })
-    assert.match(mine.text, /^2 of 3 files/)
-    assert.match(mine.text, /notes\.md/)
-    assert.match(mine.text, /\(this chat\)/)
-    assert.doesNotMatch(mine.text, /data\.json/)
-    assert.match((await text({ kind: 'image' })).text, /^1 of 3 files.*\n.*photo\.png/)
-    assert.match((await text({ q: 'nothing like it' })).text, /No files match/)
-    assert.equal((await text({ kind: 'spreadsheet' })).error, true)
-    assert.equal((await text({ chat: 'this' }, null)).error, true)
-  } finally {
-    await done()
-  }
-})
+
 
 test('the first start shelves the Markdown files earlier turns wrote, once, dated by the last turn to write each', async () => {
   const { root, store, library, chat, done } = await setup()
@@ -184,6 +156,32 @@ test('the first start shelves the Markdown files earlier turns wrote, once, date
   }
 })
 
+test('remove drops a path-based entry and hides an attachment without touching chat history', async () => {
+  const { root, store, attachments, library, chat, done } = await setup()
+  try {
+    chat('c1')
+    const sent = await attachments.importFile('brief.pdf', pdfBytes('Quarterly brief'))
+    store.createTurn(turn('c1'))
+    store.putItem('c1', { type: 'user', id: 'u1', turnId: 't-c1', text: 'Read this', attachments: [sent] } as Item)
+    const plan = join(root, 'plan.md')
+    await writeFile(plan, '# Plan\n')
+    const file = await library.add(plan, 'plan', 'c1')
+    assert.equal(library.list().length, 2)
+    library.remove(sent.id)
+    assert.equal(library.list().length, 1)
+    assert.equal(library.list()[0]!.id, file!.id)
+    assert.ok(store.sentAttachment(sent.id))
+    library.remove(file!.id)
+    assert.equal(library.list().length, 0)
+    assert.ok(!store.libraryFileBySeq(Number(file!.id.slice(1))))
+    const again = await library.add(plan, 'opened', 'c1')
+    assert.equal(again?.path, plan)
+    assert.notEqual(again?.id, file!.id)
+  } finally {
+    await done()
+  }
+})
+
 test('a picture a model made is on the shelf as generated, named for its provider, and looked up by id', async () => {
   const { store, attachments, library, chat, done } = await setup()
   try {
@@ -199,8 +197,8 @@ test('a picture a model made is on the shelf as generated, named for its provide
     assert.equal(library.entry(image.id).name, 'a-neon-horizon.jpg')
     assert.equal((await library.view(image.id)).type, 'image')
     assert.equal((await library.preview(image.id)).type, 'image')
-    const listed = await libraryTools(library, store)[0]!.run({ source: 'generated' }, { provider: 'claude', chatId: 'c1' })
-    assert.match(JSON.stringify(listed), /a-neon-horizon\.jpg/)
+    const listed = library.list().filter((entry) => entry.source === 'generated')
+    assert.equal(listed[0]!.name, 'a-neon-horizon.jpg')
   } finally {
     await done()
   }

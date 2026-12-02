@@ -1,5 +1,5 @@
-// The library: one shelf for every file a chat touched (docs/library-plan.md). The host builds
-// the entries; the panel and the `library_list` tool filter them with the same function here, so
+// The library: one shelf for every file a chat touched (README **Library**). The host builds
+// the entries; the panel and shelf filter them with the same function here, so
 // what a model lists and what the user sees under the same filters are one answer.
 
 export type LibraryKind = 'pdf' | 'markdown' | 'text' | 'image' | 'office' | 'other'

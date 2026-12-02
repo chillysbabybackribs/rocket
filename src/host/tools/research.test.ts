@@ -5,6 +5,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { researchTools } from './research.ts'
 import { webReadProblem } from '../../shared/web-evidence.ts'
+import { verificationNotice } from '../../shared/browser-verification.ts'
+
+test('research fallback preserves verification instructions and tab without source credit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'research-verification-'))
+  try {
+    const opened: string[] = []
+    const tools = researchTools({ request: async () => verificationNotice('t8', 'https://example.org/') }, dir, () => dir,
+      (_, url) => opened.push(url), async () => new Response('', { status: 403 }))
+    const result = await tools[0]!.run({ url: 'https://example.org/' }, context)
+    assert.equal(result.isError, true)
+    assert.match(output(result), /BROWSER_VERIFICATION_REQUIRED/)
+    assert.match(output(result), /read tab t8 without a URL/)
+    assert.deepEqual(opened, [])
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 const context = { provider: 'claude' as const, chatId: 'research-test' }
 const article = '<html><head><title>Research result</title></head><body><article><h1>Research result</h1><p>' + 'A measured primary research finding with documented limitations. '.repeat(30) + '</p><a href="/paper">Paper</a></article></body></html>'
@@ -45,19 +60,6 @@ test('403 falls back to browser, but a challenge is an explicit failure with no 
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('search switches engines after a challenge and never credits result destinations', async () => {
-  const seen: string[] = []
-  const tools = researchTools({ request: async op => {
-    if (op.op !== 'read') throw new Error('Unexpected operation')
-    seen.push(op.url!)
-    return op.url!.includes('google') ? '# Just a moment...' : '# Search results\n' + 'Example research https://example.org/paper '.repeat(10)
-  } }, tmpdir(), () => null, () => { throw new Error('Search must not count as a source') })
-  const result = await tools[1]!.run({ query: 'site:example.org research' }, context)
-  assert.ok(!result.isError)
-  assert.equal(seen.length, 2)
-  assert.match(output(result), /Unverified search leads from bing/)
-})
-
 test('local PDF is extracted with poppler without requiring a model or network', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'research-'))
   try {
@@ -77,4 +79,29 @@ test('local PDF is extracted with poppler without requiring a model or network',
 test('failure detector recognizes the incident without rejecting articles discussing access failures', () => {
   for (const text of ['', '# Just a moment...', 'The server returned HTTP 403 Forbidden.', 'This is a raw PDF file dump: compressed binary streams.']) assert.ok(webReadProblem(text))
   assert.equal(webReadProblem('# How to handle HTTP 403\nAn article about CAPTCHA and access denied errors.'), null)
+})
+
+test('YouTube watch URL uses innertube captions without browser or generic HTML', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'research-yt-'))
+  try {
+    const xml = `<?xml version="1.0"?><timedtext format="3"><body><p t="0" d="1000"><s>${'Spoken caption line. '.repeat(8)}</s></p></body></timedtext>`
+    const fetcher = async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const href = String(input)
+      if (href.includes('youtubei/v1/player')) {
+        return new Response(JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { title: 'Test video', author: 'Tester', lengthSeconds: '60', shortDescription: 'About it.' },
+          captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: 'https://www.youtube.com/api/timedtext?v=abc', languageCode: 'en', kind: 'asr' }] } }
+        }), { headers: { 'content-type': 'application/json' } })
+      }
+      if (href.includes('timedtext')) return new Response(xml, { headers: { 'content-type': 'text/xml' } })
+      throw new Error(`Unexpected fetch: ${href}`)
+    }
+    const tools = researchTools({ request: async () => { throw new Error('Browser should not run') } }, dir, () => dir, () => {}, fetcher as typeof fetch)
+    const result = await tools[0]!.run({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, context)
+    assert.ok(!result.isError, output(result))
+    assert.match(output(result), /youtube\+innertube/)
+    assert.match(output(result), /## Transcript/)
+    assert.match(output(result), /Spoken caption/)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

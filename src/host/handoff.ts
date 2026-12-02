@@ -1,3 +1,4 @@
+import { presentationText } from '../shared/presentation.ts'
 import { providerLabel, type Item, type Attachment, type ProviderId } from '../shared/types.ts'
 import { oneLine } from './json.ts'
 
@@ -51,10 +52,12 @@ export type Handoff = {
 
 /**
  * Null when there is nothing to hand over. `locate` gives the path of Rocket's stored copy of an
- * attachment, for naming the pictures a turn made.
+ * attachment, for naming the pictures a turn made. `chatId` lets a model fetch the turns the budget
+ * left out with chat_history instead of asking the user, which a worker may not do.
  */
 export function buildHandoff(
-  turns: MissedTurn[], budget = HANDOFF_BUDGET_CHARS, root: string | null = null, locate: (attachmentId: string) => string | null = () => null
+  turns: MissedTurn[], budget = HANDOFF_BUDGET_CHARS, root: string | null = null, locate: (attachmentId: string) => string | null = () => null,
+  chatId: string | null = null
 ): Handoff | null {
   const blocks = turns.map((turn) => blockOf(turn, root, locate)).filter((block) => block.user || block.reply || actionsOf(block).length)
   if (blocks.length === 0) return null
@@ -70,7 +73,7 @@ export function buildHandoff(
     'Since your last turn here, other assistants answered the turns below (oldest first).',
     'Treat them as earlier history of this same conversation. Any file changes they made are already on disk.',
     'The files they read and edited are named, so go straight to those rather than searching for them again.',
-    ...(dropped ? [`The ${dropped} turns before these are left out to keep this short; ask the user if you need them.`] : []),
+    ...(dropped ? [`The ${dropped} turns before these are left out to keep this short${chatId ? `; read them with chat_history (chat "${chatId}") if you need them` : ''}.`] : []),
     '',
     blocks.map(render).join('\n\n'),
     `</${TAG}>`
@@ -104,7 +107,7 @@ function blockOf(turn: MissedTurn, root: string | null, locate: (attachmentId: s
     ? ', stopped by the user before it finished'
     : turn.status === 'failed' ? ', which failed before finishing' : ''
   const user = turn.items.filter((item) => item.type === 'user').map((item) => [item.text, ...(item.attachments ?? []).map(each => `[${each.kind === 'file' ? 'File' : 'Image'}: ${each.name}; attachment ${each.id}]`)].filter(Boolean).join('\n')).join('\n\n')
-  const reply = replyOf(turn.items)
+  const reply = [replyOf(turn.items), ...turn.items.flatMap(item => item.type === 'presentation' ? [presentationText(item.view)] : [])].filter(Boolean).join('\n\n')
   const tools = turn.items.filter((item) => item.type === 'tool')
   // Files are named once each however often they were touched; a file that was edited was also read.
   const isFile = (tool: (typeof tools)[number]): boolean => (tool.kind === 'edit' || tool.kind === 'read') && tool.status !== 'failed'
@@ -127,9 +130,13 @@ function blockOf(turn: MissedTurn, root: string | null, locate: (attachmentId: s
   // A question the user has not answered is still open; one they have shows up in their next message.
   const asked = turn.items.filter((item) => item.type === 'question')
     .map((item) => `- asked the user: ${oneLine(item.text, 160)}${item.answer === null ? ' (no answer yet)' : ''}`)
+  // An orchestrating turn's workers are part of what it did; their own chats are not handed over.
+  const workers = turn.items.flatMap((item) => (item.type === 'worker'
+    ? [`- had a worker (${item.provider}, ${item.model}) ${item.status === 'done' ? 'do' : `try, which ${item.status === 'stopped' ? 'was stopped' : 'failed'}`}: ${oneLine(item.brief, 160)}${item.edited.length ? `; it edited ${item.edited.slice(0, MAX_FILES_PER_LINE).join(', ')}` : ''}`]
+    : []))
   const steps = others.slice(0, MAX_ACTIONS_PER_TURN).map((tool) => `- ${tool.kind}: ${oneLine(tool.label, 160)}${tool.status === 'failed' ? ' (failed)' : ''}`)
   if (others.length > MAX_ACTIONS_PER_TURN) steps.push(`- …and ${others.length - MAX_ACTIONS_PER_TURN} more`)
-  return { head: `### Turn answered by ${name}${ending}`, user, reply, files: [...files('edited', edited), ...files('read', read), ...images], steps, asked }
+  return { head: `### Turn answered by ${name}${ending}`, user, reply, files: [...files('edited', edited), ...files('read', read), ...images], steps: [...workers, ...steps], asked }
 }
 
 /**

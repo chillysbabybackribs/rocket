@@ -70,7 +70,7 @@ test('a reply that ends while background tasks run keeps its turn open for the f
   assert.ok(items.some((item) => item.type === 'assistant' && item.text === 'Here is what it found.'))
 })
 
-test('TodoWrite is the turn\'s plan, replaced whole on each update and never a tool row', () => {
+test('TodoWrite updates and their tool results are omitted from transcript rows', () => {
   const translator = new TurnTranslator('t')
   const todos = (list: Array<[string, string]>) => ({ todos: list.map(([content, status]) => ({ content, status, activeForm: content })) })
   const call = (id: string, input: Record<string, unknown>) => [
@@ -84,12 +84,7 @@ test('TodoWrite is the turn\'s plan, replaced whole on each update and never a t
   const second = todos([['Read the API', 'completed'], ['Add login', 'in_progress']])
   const items = [...call('w1', first), ...call('w2', second), ...call('w3', second)]
     .flatMap((message) => translator.handle(message).ops).flatMap((op) => (op.type === 'item' ? [op.item] : []))
-  assert.deepEqual(items.map((item) => item.type), ['plan', 'plan'])
-  assert.deepEqual(items.map((item) => item.id), ['t:plan', 't:plan'])
-  assert.deepEqual(items[1], {
-    type: 'plan', id: 't:plan', turnId: 't',
-    steps: [{ text: 'Read the API', status: 'done' }, { text: 'Add login', status: 'doing' }]
-  })
+  assert.deepEqual(items, [])
 })
 
 test("a turn's tokens add up its results, and its context is the last model call's input", () => {
@@ -108,4 +103,29 @@ test("a turn's tokens add up its results, and its context is the last model call
   const second = translator.handle({ type: 'result', subtype: 'success', usage: { ...usage, output_tokens: 300 }, modelUsage })
   assert.deepEqual(second.tokens, { input: 36_520, cached: 36_000, output: 1_000, context: 9_105, contextWindow: 200_000 })
   assert.equal(translator.handle({ type: 'result', subtype: 'success' }).tokens, undefined, 'a result without usage gives no reading')
+})
+
+test('Claude\'s models carry their effort levels, and a turn sets the chosen level or Rocket\'s strongest automatic level', async () => {
+  const { ClaudeAdapter } = await import('./claude.ts')
+  const adapter = new ClaudeAdapter(() => {})
+  const internals = adapter as unknown as { accountRuntime: () => Promise<unknown>; runtimeFor: () => Promise<unknown> }
+  internals.accountRuntime = async () => ({
+    supportedModels: async () => [
+      { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default', description: '' },
+      { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', description: 'Complex work', supportsEffort: true, supportedEffortLevels: ['low', 'high', 'max'] },
+      { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: 'Fast' }
+    ]
+  })
+  assert.deepEqual(await adapter.models(), [
+    { id: 'opus', label: 'Opus 5.5', description: 'Complex work', isDefault: true, efforts: [{ id: 'low', description: '' }, { id: 'high', description: '' }, { id: 'max', description: '' }], defaultEffort: null },
+    { id: 'claude-haiku-4-5', label: 'Haiku 4.5', description: 'Fast', isDefault: false }
+  ])
+
+  // The session's runtime, reduced to what a turn sets before it sends; stopping there ends the turn.
+  const set: Array<string | null> = []
+  internals.runtimeFor = async () => ({ toolKey: null, setModel: async () => {}, setEffort: async (effort: string | null) => { set.push(effort); throw new Error('stop here') } })
+  const request = { chatId: 'c', turnId: 't', cwd: '/w', sessionId: 's', model: 'opus', text: 'hi', handoff: null }
+  assert.deepEqual(await adapter.run({ ...request, effort: 'max' }, {} as never), { status: 'failed', error: 'stop here' })
+  await adapter.run(request, {} as never)
+  assert.deepEqual(set, ['max', 'max'])
 })

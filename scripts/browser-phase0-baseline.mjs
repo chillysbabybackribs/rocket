@@ -13,7 +13,7 @@ const outDir = join(root, '.artifacts', 'browser-phase0', stamp)
 
 await mkdir(outDir, { recursive: true })
 
-const args = ['run', 'check:ui', '--', 'browser-capabilities.spec.ts']
+const args = ['run', 'check:ui', '--', 'browser-resize.spec.ts']
 const child = spawn('npm', args, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: process.env })
 
 let stdout = ''
@@ -24,10 +24,10 @@ child.stderr.on('data', (chunk) => { stderr += chunk })
 const code = await new Promise((resolveCode) => child.on('close', resolveCode))
 const summary = {
   at: new Date().toISOString(),
-  spec: 'tests/ui/browser-capabilities.spec.ts',
+  spec: 'tests/ui/browser-resize.spec.ts',
   exitCode: code,
   passed: code === 0,
-  note: 'Gap test: hash goto with ?slow=1200 should read Loading without ALPHA-42 until waitFor (Phase 1 settle targets this).'
+  note: 'Browser automation MCP removed; this runs layout-only browser UI checks.'
 }
 await writeFile(join(outDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
 await writeFile(join(outDir, 'stdout.txt'), stdout)

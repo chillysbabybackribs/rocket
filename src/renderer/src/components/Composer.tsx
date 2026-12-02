@@ -1,21 +1,33 @@
 import { addDraftFiles, draftOf, updateDraft, useDraft } from '../drafts.ts'
 import { Attachments } from './Attachments.tsx'
-import { CaptureButton } from './Capture.tsx'
 import { useEffect, useLayoutEffect, useRef } from 'react'
-import { ArrowUp, Folder, MessageSquarePlus, Paperclip, Square } from 'lucide-react'
-import { PROVIDERS, isFileAttachment, providerLabel } from '../../../shared/types.ts'
+import { ArrowUp, Network, Square } from 'lucide-react'
+import { PROVIDERS, providerLabel } from '../../../shared/types.ts'
 import { usePane, usePaneChatId, usePaneView } from '../pane.ts'
 import { act } from '../app-map.ts'
-import { MAX_PANES, chooseFolder, cwdOf, paneAt, prepare, send, setProvider, stop, useApp } from '../store.ts'
+import { cwdOf, paneAt, prepare, send, setProvider, stop, useApp } from '../store.ts'
 import { ModelPicker } from './ModelPicker.tsx'
-import { ChatHistoryButton } from './History.tsx'
+import { EffortPicker } from './EffortPicker.tsx'
 import { Tabs } from './Tabs.tsx'
+import { attachComposerZoom } from '../composer-zoom.ts'
 
 const MAX_HEIGHT = 260
 
-function shortPath(path: string): string {
-  const home = window.rocket.homeDir
-  return path === home ? '~' : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+/**
+ * Solo or Orchestrate is picked in the + menu (AddMenu.tsx). While Orchestrate is on, this chip
+ * says so in the toolbar, beside the box's indigo edge, and turns it off when clicked.
+ */
+function OrchestrateChip() {
+  const pane = usePane()
+  const on = useApp((state) => paneAt(state, pane).orchestrate)
+  if (!on) return null
+  return (
+    <button type="button" className="composer-orchestrating" aria-label="Turn Orchestrate off" title="Orchestrating: the picked model plans and hands work to cheaper models. Click to go back to Solo."
+      onClick={() => void act('composer.orchestrate', { on: false, pane })}>
+      <Network size={12} />
+      <span>Orchestrate</span>
+    </button>
+  )
 }
 
 export function Composer({ placeholder }: { placeholder: string }) {
@@ -23,7 +35,6 @@ export function Composer({ placeholder }: { placeholder: string }) {
   const chatId = usePaneChatId()
   const paneKey = useApp((state) => paneAt(state, pane).key)
   const focused = useApp((state) => state.focused === pane)
-  const paneCount = useApp((state) => state.panes.length)
   const busy = useApp((state) => chatId ? state.running.has(chatId) || ['running', 'draining'].includes(state.orchestrations[chatId]?.status ?? '') : false)
   const cwd = useApp((state) => cwdOf(state, pane))
   const ready = useApp((state) => state.ready)
@@ -31,12 +42,12 @@ export function Composer({ placeholder }: { placeholder: string }) {
   const model = useApp((state) => { const current = paneAt(state, pane); return current.modelChoice[current.provider]?.id ?? null })
   const answering = usePaneView((view) => view.turns.findLast((turn) => turn.status === 'running')?.provider ?? null)
   const restored = useApp((state) => paneAt(state, pane).restored)
+  const orchestrating = useApp((state) => paneAt(state, pane).orchestrate)
   const draftKey = chatId ?? `new:${paneKey}`
-  const chatTitle = useApp((state) => state.chats.find((chat) => chat.id === chatId)?.title ?? 'the new chat')
   const draft = useDraft(draftKey)
   const { text, attachments } = draft
   const setText = (text: string): void => updateDraft(draftKey, { text })
-  const picker = useRef<HTMLInputElement>(null)
+  const entry = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   // While a turn runs, a message joins it when the provider picked is the one answering and can
   // take it; otherwise it waits for the turn to end. The host decides; this is what the box says.
@@ -49,12 +60,41 @@ export function Composer({ placeholder }: { placeholder: string }) {
     input.current?.focus()
   }, [restored])
 
-  useLayoutEffect(() => {
+  const fit = (): void => {
     const element = input.current
     if (!element) return
     element.style.height = 'auto'
     element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT)}px`
-  }, [text])
+  }
+
+  useLayoutEffect(fit, [text])
+
+  // Defer ResizeObserver reflows to the next animation frame so mutating height never triggers a
+  // same-frame ResizeObserver loop, and keep the observer across keystrokes.
+  useEffect(() => {
+    const element = input.current
+    if (!element) return
+    let frame = 0
+    const observer = new ResizeObserver(() => {
+      if (frame) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        fit()
+      })
+    })
+    observer.observe(element)
+    return () => {
+      if (frame) cancelAnimationFrame(frame)
+      observer.disconnect()
+    }
+  }, [])
+
+  useEffect(() => {
+    const scroller = entry.current
+    const content = input.current
+    if (!scroller || !content) return
+    return attachComposerZoom(scroller, content, () => false)
+  }, [])
 
   // On a new chat in the pane the keyboard goes to its composer, but only in the focused pane:
   // four composers must not fight over it. A pane merely clicked keeps the caret where it was.
@@ -82,8 +122,7 @@ export function Composer({ placeholder }: { placeholder: string }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [focused, pane])
 
-  const unsupported = attachments.some(each => !isFileAttachment(each)) && provider === 'antigravity'
-  const canSend = (text.trim() || attachments.length) && !draft.pending && !draft.sending && !unsupported
+  const canSend = Boolean(text.trim() || attachments.length) && !draft.pending && !draft.sending
   const submit = async (): Promise<void> => {
     if (!canSend || draftOf(draftKey).sending) return
     updateDraft(draftKey, { sending: true, error: null })
@@ -91,28 +130,14 @@ export function Composer({ placeholder }: { placeholder: string }) {
     updateDraft(draftKey, { sending: false })
   }
 
-  const hint = !busy || (!text.trim() && !attachments.length) ? null : steers ? 'adds to this turn' : `sends when ${waitsFor ?? 'the turn'} finishes`
-  const full = paneCount >= MAX_PANES
-
   return (
-    <div className="composer-group">
+    <div className={`composer-group${orchestrating ? ' is-orchestrating' : ''}`}>
       <div className="composer-tabs-row">
         <Tabs />
-        <ChatHistoryButton />
       </div>
       <div className="composer">
         <Attachments attachments={attachments} fresh={draft.fresh} onRemove={id => { if (!draft.sending) updateDraft(draftKey, { attachments: attachments.filter(each => each.id !== id) }) }} />
-        <div className="composer-entry">
-        <button
-          type="button"
-          className="composer-add-chat"
-          aria-label="Add a chat beside this one"
-          title={full ? 'Four chats is the most for now' : 'Add a chat beside this one'}
-          disabled={full}
-          onClick={() => void act('pane.add', { after: pane })}
-        >
-          <MessageSquarePlus size={16} />
-        </button>
+        <div className="composer-entry" ref={entry}>
         <textarea
           ref={input}
           className="composer-input"
@@ -147,46 +172,30 @@ export function Composer({ placeholder }: { placeholder: string }) {
             }
           }}
         />
-        </div>
-        <input ref={picker} type="file" className="image-file-input" multiple hidden onChange={event => {
-          addDraftFiles(draftKey, Array.from(event.target.files ?? []))
-          event.target.value = ''
-        }} />
-        <div className="composer-bar">
-          <button type="button" className="composer-attach" aria-label="Attach files" title="Attach images, PDFs or text files" disabled={draft.sending} onClick={() => picker.current?.click()}><Paperclip size={16} /></button>
-          <CaptureButton draftKey={draftKey} title={chatTitle} disabled={draft.sending} />
-          <button
-            type="button"
-            className="composer-folder"
-            title={`Working folder: ${cwd}. Click to change.`}
-            disabled={busy}
-            onClick={() => void chooseFolder(pane)}
-          >
-            <Folder size={14} />
-            <span>{shortPath(cwd)}</span>
-          </button>
-          <div className="composer-right">
-            <ModelPicker onClose={() => input.current?.focus()} />
-            {busy && (
-              <button type="button" className="send is-stop" aria-label="Stop" title="Stop (Esc)" onClick={() => stop(pane)}>
-                <Square size={11} fill="currentColor" />
-              </button>
-            )}
-            <button
-              type="button"
-              className="send"
-              aria-label={steers ? 'Add to this turn' : busy ? 'Send when the turn ends' : 'Send'}
-              title={steers ? 'Add to this turn' : busy ? 'Send when the turn ends' : 'Send'}
-              disabled={!canSend}
-              onClick={() => void submit()}
-            >
-              <ArrowUp size={17} strokeWidth={2.4} />
-            </button>
-          </div>
+        {/* Send becomes Stop in the same round button, centred on the message's right side
+            (docs/mockups/composer-final.html, concept 02). */}
+        <button
+          type="button"
+          className={`composer-go${busy ? ' is-stop' : ''}`}
+          aria-label={busy ? 'Stop' : 'Send'}
+          title={busy ? 'Stop (Esc)' : 'Send (Enter)'}
+          disabled={!busy && !canSend}
+          onClick={() => { if (busy) stop(pane); else void submit() }}
+        >
+          {busy ? <Square size={13} fill="currentColor" strokeWidth={0} /> : <ArrowUp size={18} strokeWidth={2.2} />}
+        </button>
         </div>
         {draft.pending > 0 && <div className="composer-hint" role="status">Preparing {draft.pending} image{draft.pending === 1 ? '' : 's'}…</div>}
-        {(draft.error || unsupported) && <div className="composer-hint image-error" role="alert">{draft.error || 'Antigravity cannot receive images yet. Choose Claude, Codex or Cursor.'}</div>}
-        {hint && <div className="composer-hint"><kbd>Enter</kbd> {hint} · <kbd>Esc</kbd> stops</div>}
+        {draft.error && <div className="composer-hint image-error" role="alert">{draft.error}</div>}
+        <div className="composer-bar">
+          <div className="composer-bar-left">
+            {!busy && <OrchestrateChip />}
+          </div>
+          <div className="composer-right">
+            <ModelPicker onClose={() => input.current?.focus()} />
+            <EffortPicker onClose={() => input.current?.focus()} />
+          </div>
+        </div>
       </div>
     </div>
   )

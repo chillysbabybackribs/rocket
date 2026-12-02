@@ -1,11 +1,11 @@
 import { registerLayer, raiseLayers } from './native-layers.ts'
-import { app, net, WebContentsView, type BrowserWindow, type WebContents } from 'electron'
+import { app, net, session, WebContentsView, type BrowserWindow, type WebContents } from 'electron'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Bounds, Suggestion, SuggestionList } from '../shared/types.ts'
 import { SUGGEST_PADDING, SUGGEST_ROW_HEIGHT } from '../shared/types.ts'
-import { completeAddress, conceal, isAddress, isNewTabUrl, prettyUrl, reveal } from './browser-url.ts'
+import { BROWSER_PARTITION, completeAddress, conceal, isAddress, isNewTabUrl, prettyUrl, reveal, toUrl } from './browser-url.ts'
 
 // The address field's dropdown. The rows come from the pages visited before and from Google's
 // search suggestions; they are shown in a small view of their own stacked above the page,
@@ -116,6 +116,13 @@ async function searchSuggestions(text: string): Promise<string[]> {
   }
 }
 
+// Chrome's omnibox opens a connection to where Enter would go while the user is still choosing,
+// so the page's first request skips DNS, TCP and TLS.
+function warm(item: Suggestion | undefined): void {
+  const url = item && toUrl(item.value)
+  if (url && /^https?:/i.test(url)) session.fromPartition(BROWSER_PARTITION).preconnect({ url, numSockets: 1 })
+}
+
 const NONE: SuggestionList = { items: [], selected: -1, typed: '', inline: null }
 
 export class Suggestions {
@@ -169,6 +176,7 @@ export class Suggestions {
     if (address) this.searches = []
     else this.searches = this.searches.filter((word) => word.toLowerCase().startsWith(typed.toLowerCase()))
     this.show({ items: withSearches(this.searches), selected: -1, typed: text, inline })
+    warm(local[0])
     if (address) return
     void searchSuggestions(typed).then((words) => {
       if (request !== this.request) return
@@ -180,6 +188,7 @@ export class Suggestions {
   select(index: number): void {
     if (!this.list.items.length) return
     this.list = { ...this.list, selected: index }
+    warm(this.list.items[index])
     if (this.loaded) this.view?.webContents.send('rocket:browser-suggestions', this.list)
   }
 

@@ -27,6 +27,8 @@ export type StdioJsonRpcOptions = {
   executable: string
   cwd: string
   args: string[]
+  /** Process-specific credentials; providers can authenticate without changing Rocket's environment. */
+  env?: NodeJS.ProcessEnv
   defaultTimeoutMs?: number
   /**
    * Stamped on every outgoing message as `jsonrpc`. ACP requires `'2.0'`; the Codex app-server
@@ -66,10 +68,10 @@ export class StdioJsonRpcClient extends EventEmitter {
   async start(): Promise<void> {
     if (this.child) return
     this.stopping = false
-    const { peer, executable, cwd, args } = this.options
+    const { peer, executable, cwd, args, env = process.env } = this.options
     const child = spawn(executable, args, {
       cwd,
-      env: process.env,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       ...ownProcessGroup()
     })

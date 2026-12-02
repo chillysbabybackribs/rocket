@@ -4,16 +4,17 @@ import { claudeImageContent } from './images.ts'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Options, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import type { EffortLevel, Options, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import type { Item, ModelInfo, ToolKind, TurnTokens, UsageSnapshot } from '../../shared/types.ts'
 import { withHandoff } from '../handoff.ts'
 import { clipOutput, jsonPreview, messageOf, oneLine, recordOf, stringOf } from '../json.ts'
 import { claudeRateLimitWindow, claudeUsage, mergeWindow, planName } from '../usage-parsers.ts'
 import { randomUUID } from 'node:crypto'
 import {
-  itemId, planItem, TOOL_SERVER, unavailableUsage,
+  itemId, TOOL_SERVER, unavailableUsage,
   type OpenUnprompted, type PrepareRequest, type ProviderAdapter, type RunRequest, type RunResult, type ToolEndpoint, type TurnSink
 } from './provider.ts'
+import { strongestEffort } from '../../shared/effort.ts'
 
 // Claude through the Agent SDK, which runs the Claude Code binary as a child process. One
 // `query()` over a streaming input stays alive per chat, so follow-up turns reuse the process
@@ -25,8 +26,24 @@ import {
 // - `system`/`init` carries the session id and resolved model; it repeats on resume.
 // - text / thinking / tool_use blocks arrive as content_block_start → *_delta → *_stop inside
 //   `stream_event`, then the whole `assistant` message restates them.
+// - (CLI 2.1.316, docs read 2026-12-02; run live with a saved key the same day) Anthropic documents that
+//   `ANTHROPIC_API_KEY` takes precedence over CLI sign-in. Rocket passes its saved key to the SDK
+//   child, removes an inherited shell key when no Rocket key is configured, and clears inherited
+//   DISABLE_PROMPT_CACHING flags in both modes so Claude Code's default cache remains on.
+//   Seen live that day, before the one-hour TTL was set for API-key sessions: warm turns read 90-99%
+//   of their input from cache, and the share fell after pauses over five minutes, the default TTL.
+//   The main profile, which has no saved key, read from cache on 315 of 319 recorded turns.
+//   (CLI 2.1.316, SDK 0.3.293, code.claude.com prompt-caching and env-vars pages read 2026-12-02.)
+//   TTL precedence for the main conversation: FORCE_PROMPT_CACHING_5M, then CLAUDE_CODE_PROMPT_CACHE_TTL,
+//   then the promptCacheTtl setting, then ENABLE_PROMPT_CACHING_1H, then the default (1h on a
+//   subscription within its usage, 5m on an API key). Rocket sets the env var for API-key sessions and
+//   clears an inherited FORCE_PROMPT_CACHING_5M in both modes.
 // - `user` messages carry tool_result blocks keyed by tool_use id.
 // - `result` closes the turn.
+// - (docs read 2026-10-18, CLI 2.1.302; not yet run live) MCP tools are deferred behind tool search
+//   unless ENABLE_TOOL_SEARCH is 'false'; a tool whose `tools/list` entry has
+//   `_meta: {"anthropic/alwaysLoad": true}` loads upfront (CLI 2.1.285+). The app keeps tool
+//   search off until the user defers a tool, then turns it on and marks every On tool always-loaded.
 // - (SDK 0.3.289, verified 2026-10-05) A background task (a backgrounded subagent or shell) ends
 //   with `system`/`task_notification`, and Claude Code then starts a turn of its own: stream
 //   events through to `result` with no user message. `system`/`background_tasks_changed` carries
@@ -47,14 +64,22 @@ import {
 //   so that cannot say when words sent mid-turn were read. With `--replay-user-messages` a queued
 //   message is echoed (`isReplay`, its uuid) as it drains into a turn, and `command_lifecycle
 //   {command_uuid, state}` goes queued → started → completed | cancelled. Either marks it read.
-// - (CLI 2.1.289, seen live 2026-10-05) The model's plan is its `TodoWrite` tool_use: `input.todos`
-//   is the whole list each time, `{content, status: 'pending'|'in_progress'|'completed',
-//   activeForm}`. It becomes the turn's plan item, not a tool row; its tool_result is dropped.
+// - TodoWrite calls and their results are consumed without adding transcript rows; Rocket does
+//   not show provider todo lists.
 // - (SDK 0.3.289 types, read 2026-10-05; not yet seen live) A turn's tokens: `result.usage` is the
 //   main loop's for that turn alone (`input_tokens` uncached, plus `cache_read_input_tokens` and
 //   `cache_creation_input_tokens`), subagents excluded; `result.modelUsage` is cumulative over the
 //   process and only read for `contextWindow`. Each model call's `message_start` stream event
 //   carries that call's usage, so the last one says how full the context is.
+// - (CLI 2.1.312 `supportedModels`, read live 2026-10-29) Models carry `supportedEffortLevels`
+//   (low … max; Opus 4.6 has no xhigh, Haiku 4.5 has none) with no descriptions and no default.
+//   (SDK 0.3.293 types, read; not yet run live) `applyFlagSettings({effortLevel})` sets the running
+//   session's effort, null going back to the model's default; the adapter sends it when it changes.
+// - (SDK 0.3.293 types, read 2026-10-29; not yet seen live) The `usage` control response's
+//   `rate_limits` holds `five_hour`, `seven_day`, `seven_day_oauth_apps` and per-family
+//   `seven_day_<family>` (opus, sonnet), plus `model_scoped[]` labelled by the server
+//   (`display_name`, e.g. 'Fable'). `rate_limit_event.rateLimitType` uses the same keys plus
+//   `seven_day_overage_included` and `overage`. usage-parsers.ts reads any `seven_day_<family>`.
 // The SDK has no supported way to import another model's turns into a session, so missed turns
 // ride at the head of the user's message as a tagged block.
 //
@@ -89,6 +114,30 @@ export function claudeCodeExecutable(): string | undefined {
   return undefined
 }
 
+/** Prefer Rocket's saved key and never inherit an unrelated shell key into subscription mode. */
+export function claudeEnvironment(apiKey: string | null, toolSearch: boolean): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'rocket/0.1.0', ENABLE_TOOL_SEARCH: toolSearch ? 'true' : 'false' }
+  // Prompt caching is wanted in both modes, so a launch-shell flag that switches it off, or forces
+  // the five-minute TTL on every request, is dropped whichever credential the session uses.
+  for (const name of Object.keys(env)) {
+    if (name === 'DISABLE_PROMPT_CACHING' || name.startsWith('DISABLE_PROMPT_CACHING_')) delete env[name]
+  }
+  delete env.FORCE_PROMPT_CACHING_5M
+  // API-key sessions pay per token, so they request the one-hour TTL for the main conversation: a
+  // pause of five minutes or more between turns then reads the prefix instead of rewriting it.
+  // Claude Code's own default there is five minutes. CLAUDE_CODE_PROMPT_CACHE_TTL outranks the
+  // promptCacheTtl setting in the user's settings.json, which Rocket loads, so a 5m there cannot
+  // undo this; ENABLE_PROMPT_CACHING_1H is the lower-ranked fallback for older builds. Subscription
+  // sessions get the one-hour TTL from Claude Code within the plan's usage, so they set nothing.
+  if (apiKey) {
+    env.ANTHROPIC_API_KEY = apiKey
+    env.CLAUDE_CODE_PROMPT_CACHE_TTL = '1h'
+    env.ENABLE_PROMPT_CACHING_1H = '1'
+  }
+  else delete env.ANTHROPIC_API_KEY
+  return env
+}
+
 /** Loaded on first use: the SDK is a large module the app should not pay for at startup. */
 function loadSdk(): Promise<ClaudeSdk> {
   sdkLoading ??= import('@anthropic-ai/claude-agent-sdk').catch((error: unknown) => {
@@ -99,7 +148,7 @@ function loadSdk(): Promise<ClaudeSdk> {
 }
 
 function queryOptions(
-  cwd: string, resume: string | null, model: string | null, toolsUrl: string | null, stderr: (text: string) => void
+  cwd: string, resume: string | null, model: string | null, toolsUrl: string | null, toolSearch: boolean, stderr: (text: string) => void, apiKey: string | null
 ): Options {
   const claudeExecutable = claudeCodeExecutable()
   return {
@@ -108,8 +157,10 @@ function queryOptions(
     ...(resume ? { resume } : {}),
     ...(model ? { model } : {}),
     thinking: { type: 'adaptive', display: 'summarized' },
-    // Tool search off: the app's few tools are in the prompt from the start, not one lookup away.
-    env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: 'rocket/0.1.0', ENABLE_TOOL_SEARCH: 'false' },
+    // Tool search off unless a tool is deferred: the app's tools are then in the prompt from the start,
+    // not one lookup away. With it on, the channel marks each On tool always-loaded (tools/channel.ts),
+    // so only the deferred ones wait for a search. Needs Claude Code 2.1.285 or later for that mark.
+    env: claudeEnvironment(apiKey, toolSearch),
     includePartialMessages: true,
     // Echoes each user message as Claude Code takes it, which is when words sent mid-turn are read.
     extraArgs: { 'replay-user-messages': null },
@@ -169,12 +220,15 @@ class Runtime {
     private readonly onMessage: (runtime: Runtime, message: SDKMessage) => void,
     private readonly onEnd: (runtime: Runtime, error: unknown) => void,
     /** Where this process finds the app's tools; null for one that only answers account questions. */
-    toolsUrl: string | null = null
+    toolsUrl: string | null = null,
+    /** True when some of the app's tools are deferred, which needs Claude Code's tool search. */
+    toolSearch = false,
+    apiKey: string | null = null
   ) {
     this.sessionId = resume
     this.query = sdk.query({
       prompt: this.input(),
-      options: queryOptions(cwd, resume, model, toolsUrl, (text) => { this.stderrTail = (this.stderrTail + text).slice(-2_000) })
+      options: queryOptions(cwd, resume, model, toolsUrl, toolSearch, (text) => { this.stderrTail = (this.stderrTail + text).slice(-2_000) }, apiKey)
     })
     void this.consume()
   }
@@ -201,6 +255,16 @@ class Runtime {
     if (model === this.model) return
     await this.query.setModel(model ?? undefined)
     this.model = model
+  }
+
+  /** The effort this process was last set to; null is the model's own default. */
+  private effort: string | null = null
+
+  /** Set the live session's effort level; null goes back to the model's default. */
+  async setEffort(effort: string | null): Promise<void> {
+    if (effort === this.effort) return
+    await this.query.applyFlagSettings({ effortLevel: effort as EffortLevel | null })
+    this.effort = effort
   }
 
   /** Settles once the process has started and answered its handshake. */
@@ -282,12 +346,17 @@ class Runtime {
 export class ClaudeAdapter implements ProviderAdapter {
   readonly id = 'claude' as const
   private readonly runtimes = new Map<string, Runtime>()
+  private catalog: ModelInfo[] | null = null
   private lastUsage: UsageSnapshot | null = null
   private probe: Runtime | null = null
   private probeTimer: NodeJS.Timeout | null = null
   private openUnprompted: OpenUnprompted | null = null
 
-  constructor(private readonly onUsage: (snapshot: UsageSnapshot) => void, private readonly tools: ToolEndpoint = null) {}
+  constructor(
+    private readonly onUsage: (snapshot: UsageSnapshot) => void,
+    private readonly tools: ToolEndpoint = null,
+    private readonly apiKey: () => string | null = () => null
+  ) {}
 
   async run(request: RunRequest, sink: TurnSink): Promise<RunResult> {
     let runtime: Runtime
@@ -295,6 +364,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       runtime = await this.runtimeFor(request.chatId, request)
       if (runtime.toolKey) this.tools?.bind(runtime.toolKey, request.chatId)
       await runtime.setModel(request.model)
+      await runtime.setEffort(request.effort ?? await this.defaultEffort(request.model))
     } catch (error) {
       return { status: 'failed', error: messageOf(error) }
     }
@@ -371,12 +441,15 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   async usage(): Promise<UsageSnapshot> {
+    if (this.apiKey()) return unavailableUsage('claude', 'Claude subscription usage is unavailable while an API key is active. Check your Anthropic Console for API usage and billing.')
     return this.readUsage(await this.accountRuntime())
   }
 
   /** The CLI's own catalog for the signed-in account. Aliases of one model collapse to one entry. */
   async models(): Promise<ModelInfo[]> {
-    const infos = await (await this.accountRuntime()).supportedModels()
+    if (this.catalog) return this.catalog
+    const runtime = await this.accountRuntime()
+    const infos = await runtime.supportedModels()
     const defaultTarget = infos.find((info) => info.value === 'default')?.resolvedModel ?? null
     const seen = new Set<string>()
     const models: ModelInfo[] = []
@@ -385,14 +458,27 @@ export class ClaudeAdapter implements ProviderAdapter {
       const identity = info.resolvedModel ?? info.value
       if (seen.has(identity)) continue
       seen.add(identity)
+      // Claude Code names its levels but does not describe them, or say which one it uses by default.
+      const efforts = info.supportsEffort && info.supportedEffortLevels?.length
+        ? { efforts: info.supportedEffortLevels.map((id) => ({ id, description: '' })), defaultEffort: null }
+        : {}
       models.push({
         id: info.value,
         label: info.displayName || info.value,
         description: info.description ?? '',
-        isDefault: defaultTarget !== null && identity === defaultTarget
+        isDefault: defaultTarget !== null && identity === defaultTarget,
+        ...efforts
       })
     }
+    if (runtime.alive) this.catalog = models
     return models
+  }
+
+  /** Claude does not report a default effort; Rocket uses the strongest live level automatically. */
+  private async defaultEffort(model: string | null): Promise<string | null> {
+    const catalog = this.catalog ?? await this.models().catch(() => [])
+    const entry = catalog.find((each) => each.id === model) ?? (model ? undefined : catalog.find((each) => each.isDefault))
+    return strongestEffort(entry)
   }
 
   shutdown(): void {
@@ -401,6 +487,13 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.probe = null
     for (const runtime of this.runtimes.values()) runtime.close()
     this.runtimes.clear()
+  }
+
+  /** Credential changes invalidate account probes, model lists and every warm process. */
+  resetAuthentication(): void {
+    this.shutdown()
+    this.catalog = null
+    this.lastUsage = null
   }
 
   /**
@@ -413,7 +506,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     const sdk = await loadSdk()
     const live = [...this.runtimes.values()].find((runtime) => runtime.alive)
     if (live) return live
-    if (!this.probe?.alive) this.probe = new Runtime(sdk, homedir(), null, null, () => {}, () => {})
+    if (!this.probe?.alive) this.probe = new Runtime(sdk, homedir(), null, null, () => {}, () => {}, null, false, this.apiKey())
     const probe = this.probe
     if (this.probeTimer) clearTimeout(this.probeTimer)
     this.probeTimer = setTimeout(() => {
@@ -448,7 +541,9 @@ export class ClaudeAdapter implements ProviderAdapter {
       request.model,
       (source, message) => this.onMessage(source, message),
       (source, error) => this.onEnd(source, error),
-      toolKey && this.tools ? this.tools.url('claude', toolKey) : null
+      toolKey && this.tools ? this.tools.url('claude', toolKey) : null,
+      this.tools?.defers?.('claude') ?? false,
+      this.apiKey()
     )
     runtime.toolKey = toolKey
     return this.hold(key, runtime)
@@ -668,9 +763,8 @@ export class TurnTranslator {
    * come, counted per text: a turn can say the same thing twice, and each saying is its own row.
    */
   private readonly awaited = new Map<string, number>()
-  /** TodoWrite calls, which become the turn's plan rather than tool rows. */
+  /** TodoWrite calls whose matching tool results are also omitted from the transcript. */
   private readonly planCalls = new Set<string>()
-  private lastPlan = ''
   private messageCount = 0
   private pendingError: string | null = null
   private model: string | null = null
@@ -850,7 +944,7 @@ export class TurnTranslator {
   private startTool(id: string, name: string, input: Record<string, unknown>): Op[] {
     if (name === 'TodoWrite') {
       this.planCalls.add(id)
-      return this.plan(input)
+      return []
     }
     if (this.tools.has(id)) return []
     const item: ToolItem = { type: 'tool', id: itemId(this.turnId, id), turnId: this.turnId, status: 'running', output: '', ...describeTool(name, input) }
@@ -858,19 +952,9 @@ export class TurnTranslator {
     return [{ type: 'item', item }]
   }
 
-  /** The whole list arrives with each TodoWrite; the plan item is replaced when it has changed. */
-  private plan(input: Record<string, unknown>): Op[] {
-    const item = planItem(this.turnId, input.todos, (todo) => stringOf(todo.content))
-    if (!item) return []
-    const key = JSON.stringify(item)
-    if (key === this.lastPlan) return []
-    this.lastPlan = key
-    return [{ type: 'item', item }]
-  }
-
   /** Arguments stream after the call is announced; re-describe it once they are known. */
   private relabelTool(id: string, input: Record<string, unknown>): Op[] {
-    if (this.planCalls.has(id)) return this.plan(input)
+    if (this.planCalls.has(id)) return []
     const tool = this.tools.get(id)
     if (!tool || tool.item.status !== 'running' || Object.keys(input).length === 0) return []
     const described = describeTool(tool.name, input)

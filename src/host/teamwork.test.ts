@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { Chat, Item, Turn } from '../shared/types.ts'
 import { Store } from './store.ts'
+import { commitPaths, snapshot } from './git.ts'
 import { Teamwork, type Working } from './teamwork.ts'
 
 /** A real repository in a temp folder, with one commit. */
@@ -50,6 +51,31 @@ function setup(dir: string) {
   }
   return { store, working, warnings, changed, teamwork, chat, turn }
 }
+
+test('workspace profile files stay out of turn snapshots and commits even when tracked', async () => {
+  const { dir, git, write } = repo()
+  try {
+    const tracked = '.rocket-profile/rocket.db'
+    const untracked = '.rocket-profile/journal.jsonl'
+    mkdirSync(join(dir, '.rocket-profile'))
+    write(tracked, 'old profile')
+    git('add', tracked)
+    git('commit', '-qm', 'previously tracked profile')
+    write(tracked, 'current profile')
+    write(untracked, 'private journal')
+    write('a.ts', 'new source')
+
+    const tree = await snapshot(dir)
+    assert.ok(tree)
+    assert.equal(git('ls-tree', '-r', '--name-only', tree), 'a.ts\nb.ts')
+    assert.deepEqual(await commitPaths(dir, [tracked, untracked, 'a.ts'], 'source only'), ['a.ts'])
+    assert.equal(git('show', `HEAD:${tracked}`), 'old profile')
+    assert.equal(readFileSync(join(dir, tracked), 'utf8'), 'current profile')
+    assert.equal(readFileSync(join(dir, untracked), 'utf8'), 'private journal')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('what a turn changed is kept with it as a patch, with totals on the turn, leaving out another running turn\'s file', async () => {
   const { dir, write } = repo()
@@ -117,6 +143,49 @@ test('undo puts a turn\'s files back, removes the ones it made, commits the reve
     assert.deepEqual(await teamwork.undoable(second.id), { offered: false, reason: 'b.ts changed since.' })
     await assert.rejects(teamwork.undo(second.id), /b\.ts changed since/)
     assert.equal(readFileSync(join(dir, 'a.ts'), 'utf8'), 'second rewrite\n', 'nothing was touched')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a turn whose diff is larger than any buffer is kept cut at a file boundary, committed, and not offered for undo', async () => {
+  const { dir, git, write } = repo()
+  try {
+    const { store, teamwork, warnings, chat, turn } = setup(dir)
+    chat('one')
+    await teamwork.context('one', 'claude', true)
+    // Two files whose patch together passes the 32 MB that a whole read of git's output allowed.
+    write('big1.txt', 'x\n'.repeat(6_000_000))
+    write('big2.txt', 'y\n'.repeat(6_000_000))
+    const ended = turn('one', 'claude', 'Generate big files', 'completed')
+    await teamwork.turnEnded(ended)
+    assert.deepEqual(warnings, [])
+    const kept = store.turnPatch(ended.id)!
+    assert.equal(kept.truncated, true)
+    assert.match(kept.patch, /^diff --git a\/big1\.txt/m)
+    assert.doesNotMatch(kept.patch, /big2\.txt/, 'the cut falls between files')
+    assert.equal(git('log', '-1', '--format=%s'), 'Generate big files')
+    assert.equal(git('status', '--porcelain'), '')
+    assert.deepEqual(await teamwork.undoable(ended.id), { offered: false, reason: 'Only part of what this turn changed is kept, so it cannot all be put back.' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a file deleted by the turn whose deletion is already staged is committed with the rest', async () => {
+  const { dir, git, write } = repo()
+  try {
+    const { teamwork, warnings, chat, turn } = setup(dir)
+    chat('one')
+    await teamwork.context('one', 'claude', true)
+    git('rm', '-q', 'a.ts')
+    write('b.ts', 'changed by the turn\n')
+    const ended = turn('one', 'claude', 'Drop a, change b', 'completed')
+    await teamwork.turnEnded(ended)
+    assert.deepEqual(warnings, [])
+    assert.equal(git('log', '-1', '--format=%s'), 'Drop a, change b')
+    assert.equal(git('show', '--name-status', '--format=', 'HEAD'), 'D\ta.ts\nM\tb.ts')
+    assert.equal(git('status', '--porcelain'), '')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

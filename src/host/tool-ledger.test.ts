@@ -7,8 +7,6 @@ import test from 'node:test'
 import { ToolLedger, safeEvidence, normalizedError } from './tool-ledger.ts'
 import { loadToolLedgerPanel, setToolLedgerReview } from './tool-ledger-panel.ts'
 import { failureResult, ToolRegistry, type Tool } from './tools/registry.ts'
-import { toolHistoryTools } from './tools/tool-history.ts'
-import { toolReviewTools } from './tools/tool-review.ts'
 
 const context = { provider: 'codex' as const, chatId: 'chat-1' }
 const tool: Tool = { name: 'probe', description: 'Probe a fixture.', inputSchema: { type: 'object' }, run: () => ({ content: [] }) }
@@ -91,7 +89,7 @@ test('broken recording and diagnostics do not change tool behavior', async () =>
   assert.equal((await registry.call('missing', {}, context)).structuredContent?.error?.code, 'UNKNOWN_TOOL')
 })
 
-test('query tool validates filters and bounds JSON responses without returning arguments in lists', async () => {
+test('the ledger tool validates filters and returns whole lists without arguments', async () => {
   const f = fixture()
   try {
     for (let i = 0; i < 30; i++) {
@@ -99,15 +97,9 @@ test('query tool validates filters and bounds JSON responses without returning a
       const id = f.ledger.start('probe', tool, { code: 'x'.repeat(9000) }, context)
       f.ledger.finish(id, failureResult('UNCLASSIFIED', `failure ${i}: ${'text '.repeat(1000)}`, 'tool'))
     }
-    const query = toolHistoryTools(f.ledger)[0]
-    assert.equal((await query.run({ limit: Infinity }, context)).isError, true)
-    const response = await query.run({ mode: 'calls', since: 0, limit: 50 }, context)
-    assert.equal(response.content[0].type, 'text')
-    if (response.content[0].type !== 'text') return
-    assert.ok(Buffer.byteLength(response.content[0].text) <= 12_000)
-    const data = JSON.parse(response.content[0].text)
-    assert.equal(data.truncated, true)
-    assert.equal(data.calls[0].arguments, undefined)
+    const calls = f.ledger.query({ since: 0, limit: 50 }) as any
+    assert.equal(calls.calls.length, 30)
+    assert.equal(calls.calls[0].arguments, undefined)
   } finally { f.ledger.close(); f.cleanup() }
 })
 
@@ -147,22 +139,18 @@ test('review annotations stay separate, support retry links and a bounded queue'
     f.ledger.finish(failId, failureResult('AMBIGUOUS_TARGET', 'Two matching targets.', 'operation'))
     const okId = f.ledger.start('probe', tool, {}, context)
     f.ledger.finish(okId, { content: [{ type: 'text', text: '{}' }] })
-    const reviewTool = toolReviewTools(f.ledger)[0]
-    const missing = await reviewTool.run({ action: 'get', callId: '00000000-0000-4000-8000-000000000000' }, context)
-    assert.equal(missing.structuredContent?.error?.code, 'NOT_FOUND')
-    const annotated = await reviewTool.run({ action: 'annotate', callId: failId, lifecycle: 'diagnosed', causeCode: 'AMBIGUOUS_TARGET', causeNote: 'Matched greeting text in another pane.', proposedFix: 'Select pane by tab label or pane id.' }, context)
-    assert.equal(JSON.parse(String(annotated.content[0].type === 'text' && annotated.content[0].text)).review.lifecycle, 'diagnosed')
-    const linked = await reviewTool.run({ action: 'link_retry', callId: failId, retryCallId: okId }, context)
-    assert.equal(JSON.parse(String(linked.content[0].type === 'text' && linked.content[0].text)).review.retryCallId, okId)
+    assert.throws(() => f.ledger.upsertReview('00000000-0000-4000-8000-000000000000', { lifecycle: 'diagnosed' }), /Unknown call ID/)
+    f.ledger.upsertReview(failId, { lifecycle: 'diagnosed', causeCode: 'AMBIGUOUS_TARGET', causeNote: 'Matched greeting text in another pane.', proposedFix: 'Select pane by tab label or pane id.' })
+    assert.equal(f.ledger.review(failId)?.lifecycle, 'diagnosed')
+    f.ledger.linkRetry(failId, okId)
+    assert.equal(f.ledger.review(failId)?.retryCallId, okId)
     const detail = (f.ledger.query({ callId: failId, since: 0 }) as any).calls[0]
     assert.equal(detail.review.lifecycle, 'diagnosed')
     assert.equal(detail.finish.error.code, 'AMBIGUOUS_TARGET')
-    const queueResponse = await reviewTool.run({ action: 'queue', since: 0 }, context)
-    const queue = JSON.parse(String(queueResponse.content[0].type === 'text' && queueResponse.content[0].text))
+    const queue = f.ledger.reviewQueue({ since: 0 })
     assert.equal(queue.queue.some((row: any) => row.callId === failId), true)
-    await reviewTool.run({ action: 'annotate', callId: failId, lifecycle: 'verified' }, context)
-    const clearedResponse = await reviewTool.run({ action: 'queue', since: 0 }, context)
-    const cleared = JSON.parse(String(clearedResponse.content[0].type === 'text' && clearedResponse.content[0].text))
+    f.ledger.upsertReview(failId, { lifecycle: 'verified' })
+    const cleared = f.ledger.reviewQueue({ since: 0 })
     assert.equal(cleared.queue.some((row: any) => row.callId === failId), false)
     f.advance(31 * 86_400_000)
     f.ledger.prune()
@@ -204,4 +192,99 @@ test('opening an unavailable ledger can be handled without corrupting an existin
     writeFileSync(file, 'keep')
     assert.throws(() => new ToolLedger(join(file, 'calls.db'), 'build'))
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('output measurement counts UTF-8 text and images before clipping, without storing result bodies', async () => {
+  const f = fixture()
+  try {
+    const text = '🙂'.repeat(4000)
+    const registry = new ToolRegistry(undefined, f.ledger).add({ ...tool, run: () => ({ content: [
+      { type: 'text', text }, { type: 'text', text: 'é' }, { type: 'image', data: 'private-image', mimeType: 'image/png' }
+    ] }) })
+    await registry.call('probe', {}, context)
+    const row = f.ledger.query().calls[0]
+    assert.deepEqual(row.finish?.output, { textBytes: 16002, imageCount: 1 })
+    const totals = f.ledger.statsSince(0).tools[0].output
+    assert.equal(totals.maxTextBytes, 16002)
+    assert.equal(totals.measuredCalls, 1)
+    assert.ok(!JSON.stringify(row).includes('private-image'))
+    assert.ok(!JSON.stringify(row).includes(text))
+    // Legacy finish records remain unknown, not measured zero-byte responses.
+    const legacy = f.ledger.start('probe', tool, { legacy: true }, context)
+    const db = new DatabaseSync(f.path)
+    db.prepare('INSERT INTO finishes VALUES (?, ?)').run(legacy, JSON.stringify({ at: 1000, durationMs: 0, outcome: 'success', artifacts: [] }))
+    db.close()
+    assert.equal(f.ledger.statsSince(0).tools[0].output.measuredCalls, 1)
+    assert.equal(f.ledger.statsSince(0).tools[0].successes, 2)
+  } finally { f.ledger.close(); f.cleanup() }
+})
+
+test('same-input sequence reports immediate outcomes, not an assumed eventual recovery', () => {
+  const f = fixture()
+  try {
+    const call = (fail: boolean, args: Record<string, unknown> = { tab: 't1' }) => {
+      const id = f.ledger.start('probe', tool, args, context)
+      f.ledger.finish(id, fail ? failureResult('STALE', 'Stale tab.') : { content: [] })
+      return id
+    }
+    const first = call(true)
+    call(true)
+    call(false)
+    const recovery = f.ledger.statsSince(0).failureGroups[0].recovery
+    assert.deepEqual(recovery, { linkedSuccess: 0, sameInputSuccess: 1, repeatedFailure: 1, unknown: 0 })
+    const changed = call(false, { tab: 't2' })
+    f.ledger.linkRetry(first, changed)
+    assert.deepEqual(f.ledger.statsSince(0).failureGroups[0].recovery, { linkedSuccess: 1, sameInputSuccess: 1, repeatedFailure: 0, unknown: 0 })
+    // The reset must remove both measurements and recovery annotations.
+    f.ledger.clear()
+    assert.deepEqual(f.ledger.statsSince(0).failureGroups, [])
+  } finally { f.ledger.close(); f.cleanup() }
+})
+
+test('recovery does not join overlapping calls, different inputs, providers or chats', () => {
+  const f = fixture()
+  try {
+    const failure = f.ledger.start('probe', tool, { password: 'one' }, context)
+    const concurrent = f.ledger.start('probe', tool, { password: 'one' }, context)
+    // Same-millisecond overlap must also remain unknown.
+    f.ledger.finish(failure, failureResult('BAD', 'Failed.'))
+    f.ledger.finish(concurrent, { content: [] })
+    for (const [args, ctx] of [
+      [{ password: 'two' }, context],
+      [{ password: 'one' }, { ...context, chatId: 'other' }],
+      [{ password: 'one' }, { ...context, provider: 'claude' as const }]
+    ] as const) {
+      const id = f.ledger.start('probe', tool, args, ctx)
+      f.ledger.finish(id, { content: [] })
+      if (ctx.chatId !== context.chatId || ctx.provider !== context.provider) assert.throws(() => f.ledger.linkRetry(failure, id), /same tool/)
+      assert.equal(f.ledger.statsSince(0).failureGroups[0].recovery.unknown, 1)
+    }
+  } finally { f.ledger.close(); f.cleanup() }
+})
+
+test('automatic recovery requires a known turn, a matching version and a ten-minute window', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rocket-recovery-'))
+  let at = 1000, turnId: string | null = 'one'
+  const ledger = new ToolLedger(join(dir, 'calls.db'), 'build', () => ({ model: null, turnId }), () => at)
+  try {
+    const call = (failed: boolean, selected = tool) => {
+      const id = ledger.start('probe', selected, {}, context)
+      ledger.finish(id, failed ? failureResult('BAD', 'Failed.') : { content: [] })
+      return id
+    }
+    const failed = call(true)
+    turnId = 'two'
+    call(false)
+    turnId = 'one'
+    call(false, { ...tool, version: 2 })
+    at += 600_001
+    call(false)
+    turnId = null
+    call(true)
+    call(false)
+    assert.equal(ledger.statsSince(0).failureGroups[0].recovery.unknown, 2)
+    const failedAgain = call(true)
+    assert.throws(() => ledger.linkRetry(failed, failedAgain), /successful/)
+    assert.throws(() => ledger.upsertReview(failed, { lifecycle: 'verified', retryCallId: failed }), /successful/)
+  } finally { ledger.close(); rmSync(dir, { recursive: true, force: true }) }
 })

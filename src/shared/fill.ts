@@ -239,6 +239,38 @@ function short(text: string, max = 70): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
+const READERS = new Set(['cat', 'sed', 'head', 'tail', 'nl', 'less', 'bat'])
+const SEARCHERS = new Set(['rg', 'grep', 'egrep', 'ag', 'find', 'fd'])
+
+/** A command's words, quotes taken off; good enough for the one-line commands models run. */
+function words(command: string): string[] {
+  return [...command.matchAll(/'([^']*)'|"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((match) => match[1] ?? match[2] ?? match[3]!)
+}
+
+/**
+ * A shell command that only reads files or searches them, as such: some providers read through
+ * the shell (Codex runs `sed -n 1,80p file`), and the step should say so the same as a read tool.
+ * Leading `cd dir &&` is skipped; the first command of a chain is the one that counts.
+ */
+export function commandIntent(label: string): { kind: 'read'; files: string[] } | { kind: 'search'; query: string } | null {
+  let command = label.trim()
+  const shell = /^(?:\/\S*\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1$/.exec(command)
+  if (shell) command = shell[2]!
+  const segments = command.split(/\s*(?:&&|;|\|\|?)\s*/).filter((segment) => !/^cd\s/.test(segment))
+  const [name, ...args] = words(segments[0] ?? '')
+  if (!name) return null
+  const plain = args.filter((arg) => !arg.startsWith('-') && !/^\d*,?\d*p$/.test(arg))
+  if (READERS.has(name)) {
+    const files = plain.filter((arg) => /[./]/.test(arg))
+    return files.length ? { kind: 'read', files } : null
+  }
+  if (SEARCHERS.has(name)) {
+    const query = name === 'find' || name === 'fd' ? plain.at(-1) : plain[0]
+    return query ? { kind: 'search', query } : null
+  }
+  return null
+}
+
 /**
  * What the chip says a turn is doing, from the item it just reported; null for an item that
  * changes nothing worth saying. Read from the model's own tool calls, so it is never invented.
@@ -253,19 +285,27 @@ export function describeStep(item: Item, pageUrl: string): string | null {
   }
   const label = item.label
   switch (item.kind) {
-    case 'command': return `Running ${short(label, 60)}`
+    case 'command': {
+      const intent = commandIntent(label)
+      if (intent?.kind === 'read') return `Reading ${short(intent.files.map((file) => file.split('/').at(-1) || file).join(', '), 50)}`
+      if (intent?.kind === 'search') return `Searching files for ${short(intent.query, 50)}`
+      return `Running ${short(label, 60)}`
+    }
     case 'read': return `Reading ${short(label.split('/').at(-1) || label, 50)}`
     case 'search': return `Searching files for ${short(label, 50)}`
     case 'edit': return `Writing ${short(label.split('/').at(-1) || label, 50)}`
     case 'web': return /^https?:\/\//i.test(label) ? `Opening ${pageLine(label)}` : `Searching the web for “${short(label, 50)}”`
-    case 'mcp': {
+    case 'mcp':
+    case 'other': {
       const tool = /^\S+ · (\w+)/.exec(label)?.[1] ?? ''
+      // A provider's own tool with no server named: its name is the label's first word.
+      if (item.kind === 'other' && !tool) {
+        const name = /^[A-Za-z][\w.-]*/.exec(label)?.[0]
+        return name ? `Using ${short(name, 40)}` : 'Working'
+      }
       const url = argOf(label, 'url')
       const here = url ? pageKey(url) === pageKey(pageUrl) : true
       if (tool === 'browser_read') return url && !here ? `Opening ${pageLine(url)}` : 'Reading the page'
-      if (tool === 'browser_screenshot') return 'Looking at the page'
-      if (tool === 'browser_run') return 'Working in a page'
-      if (tool === 'browser_download') return 'Downloading a file'
       return tool ? `Using ${tool.replace(/_/g, ' ')}` : 'Using a tool'
     }
     default: return 'Working'

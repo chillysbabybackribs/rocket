@@ -1,5 +1,7 @@
 /** Truncate JSON bodies appended to browser_read for CRM-style record APIs. */
 
+import { formatAttachedCaptions } from '../host/tools/youtube-transcript.ts'
+
 export const JSON_ATTACH_LIMIT = 4_096
 
 export function truncateJsonBody(text: string, limit = JSON_ATTACH_LIMIT): string {
@@ -9,6 +11,8 @@ export function truncateJsonBody(text: string, limit = JSON_ATTACH_LIMIT): strin
 }
 
 export function formatAttachedJson(requestId: string, body: string, limit = JSON_ATTACH_LIMIT): string {
+  const captions = formatAttachedCaptions(requestId, body, limit)
+  if (captions) return captions
   const clipped = truncateJsonBody(body, limit)
   return `## Attached JSON (from ${requestId})\n\`\`\`json\n${clipped}\n\`\`\``
 }

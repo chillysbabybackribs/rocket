@@ -1,5 +1,5 @@
 import { session } from 'electron'
-import { BROWSER_PARTITION, NEW_TAB_URL } from './browser-url.ts'
+import { BROWSER_PARTITION } from './browser-url.ts'
 
 // Install before any window or restored tab can navigate. Both the app's net.fetch calls
 // and embedded pages must obey the same policy, including after a full app restart.
@@ -11,7 +11,6 @@ export function isolateUiTestNetwork(value: string | undefined): void {
   for (const target of [session.defaultSession, session.fromPartition(BROWSER_PARTITION)]) {
     target.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, done) => {
       if (new URL(details.url).origin === origin.origin) done({})
-      else if (details.url === NEW_TAB_URL) done({ redirectURL: `${origin.origin}/one` })
       else done({ cancel: true })
     })
   }

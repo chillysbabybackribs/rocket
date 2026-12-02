@@ -63,11 +63,3 @@ export function citationMarks(sources: TurnSources | null): Record<string, boole
   if (!sources?.cited.length) return undefined
   return Object.fromEntries(sources.cited.flatMap(({ url, opened }) => { const key = pageKey(url); return key ? [[key, opened]] : [] }))
 }
-
-/** What the next message in a chat is told when its last reply cited pages the turn never opened; null when it did not. */
-export function sourcesNotice(sources: TurnSources | null): string | null {
-  const unopened = sources?.cited.filter((entry) => !entry.opened) ?? []
-  if (!unopened.length) return null
-  const count = unopened.length === 1 ? 'a page' : `${unopened.length} pages`
-  return `<sources>\nThe last reply in this chat cited ${count} its turn never opened: ${unopened.map((entry) => entry.url).join(', ')}. A search result is a lead, not a source. Cite only pages you opened this turn, and say a claim is not verified when you could not open its primary page.\n</sources>`
-}

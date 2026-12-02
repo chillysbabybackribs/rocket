@@ -7,6 +7,7 @@ import {
 } from '../shared/fill.ts'
 import type { Hub } from './hub.ts'
 import { messageOf } from './json.ts'
+import { bindingWindow } from '../shared/usage.ts'
 import type { Store } from './store.ts'
 
 // "Fill with Rocket", the host's half (the design is docs/mockups/fill-with-rocket.html). Main
@@ -180,7 +181,7 @@ export class FillRunner {
       try {
         const usage = await this.hub.usage(entry.id)
         if (usage.unavailable) return null
-        return { provider: entry.id, used: Math.max(0, ...usage.windows.map((window) => window.percent)) }
+        return { provider: entry.id, used: bindingWindow(usage.windows)?.percent ?? 0 }
       } catch {
         return null
       }

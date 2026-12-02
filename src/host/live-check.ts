@@ -15,7 +15,7 @@ import { ClaudeAdapter } from './providers/claude.ts'
 import { CodexAdapter } from './providers/codex.ts'
 import { CursorAdapter } from './providers/cursor.ts'
 import { Store } from './store.ts'
-import { answerMessage, askTools } from './tools/ask.ts'
+import { answerMessage } from './tools/ask.ts'
 import { browserTools } from './tools/browser.ts'
 import { ToolChannel } from './tools/channel.ts'
 import { ToolRegistry } from './tools/registry.ts'
@@ -54,12 +54,12 @@ const emit = (event: HostEvent): void => {
 // The app's tools are served for real, but the browser is the app's, so a call to one answers
 // that it is unavailable: ASK='Call browser_read on https://example.com ...' checks that a
 // provider can reach the tools. Antigravity is registered under a name of its own, so a check
-// never moves the running app's entry in agy's config. ask_user is served for real; ANSWER=1
-// clicks the suggested option after the turn, as the user would.
+// never moves the running app's entry in agy's config. ANSWER=1 clicks a question card if the
+// model posted one through its provider; there is no ask_user MCP tool.
 const tools = new ToolChannel(
   new ToolRegistry().add(...browserTools({
     request: async () => { throw new Error('PELICAN-42: the browser is only available inside the app') }
-  }, tmpdir())).add(...askTools(() => hub)),
+  }, tmpdir())),
   null,
   (provider) => hub.runningChat(provider)
 )

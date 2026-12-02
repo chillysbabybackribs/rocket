@@ -36,15 +36,19 @@ const bridge: RocketBridge = {
   },
   saveAttachmentAs: (name) => ipcRenderer.invoke('rocket:save-attachment-as', name),
   revealAttachment: (path) => ipcRenderer.invoke('rocket:reveal-attachment', path),
+  searchImageOnGoogle: (path, mimeType) => ipcRenderer.invoke('rocket:search-image-google', path, mimeType),
   openChatLink: (href, cwd) => ipcRenderer.invoke('rocket:chat-link', href, cwd),
   onOpen: (listener) => listen<{ href: string; cwd: string }>('rocket:open', listener),
   homeDir: homedir(),
   browser: {
     send: (command) => ipcRenderer.send('rocket:browser', command),
     onState: (listener) => listen<BrowserState>('rocket:browser-state', listener),
+    onAgentFollow: (listener) => listen<void>('rocket:browser-follow', listener),
     onSuggestions: (listener) => listen<SuggestionList>('rocket:browser-suggestions', listener),
     onFill: (listener) => listen<FillChipState>('rocket:fill-chip', listener),
-    onFocusAddress: (listener) => listen<void>('rocket:browser-focus-address', listener)
+    onFocusAddress: (listener) => listen<void>('rocket:browser-focus-address', listener),
+    onPageWheel: (listener) => listen<{ deltaY: number; deltaMode: number; x: number; y: number }>('rocket:browser-page-wheel', listener),
+    onZoomReset: (listener) => listen<{ x: number; y: number }>('rocket:browser-zoom-reset', listener)
   },
 }
 

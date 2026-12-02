@@ -35,6 +35,21 @@ export function pageLib(): void {
     return id
   }
 
+  // Web components keep their insides in shadow roots, which a selector does not reach; the open
+  // ones are searched too, after the tree they hang from (Reddit's search box is one).
+  const shadowRoots = (root: ParentNode): ShadowRoot[] => {
+    const found: ShadowRoot[] = []
+    const collect = (node: ParentNode): void => {
+      for (const el of node.querySelectorAll('*')) if (el.shadowRoot) { found.push(el.shadowRoot); collect(el.shadowRoot) }
+    }
+    const own = (root as Element).shadowRoot
+    if (own) { found.push(own); collect(own) }
+    collect(root)
+    return found
+  }
+  const deepAll = (selector: string, root: ParentNode = document): Element[] =>
+    [root, ...shadowRoots(root)].flatMap((each) => [...each.querySelectorAll(selector)])
+
   const clean = (value: string | null | undefined, max = 80): string => {
     const text = (value ?? '').replace(/\s+/g, ' ').trim()
     return text.length > max ? `${text.slice(0, max - 1)}…` : text
@@ -52,7 +67,8 @@ export function pageLib(): void {
   }
   const nameOf = (el: Element): string => {
     const field = el as HTMLInputElement
-    const labelled = el.getAttribute('aria-labelledby')?.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? '').join(' ')
+    const home = el.getRootNode() as Document | ShadowRoot
+    const labelled = el.getAttribute('aria-labelledby')?.split(/\s+/).map((id) => home.getElementById?.(id)?.textContent ?? '').join(' ')
     const label = field.labels?.[0]?.innerText ?? el.closest('label')?.innerText
     const button = el.tagName === 'INPUT' && /^(submit|button|reset)$/.test(field.type) ? field.value : ''
     return clean(el.getAttribute('aria-label') || labelled || button || label || field.placeholder || (el as HTMLElement).innerText
@@ -70,7 +86,19 @@ export function pageLib(): void {
     return href.length > 110 ? refOf(el) : href
   }
 
-  const readText = (root: Element, max: number): string => {
+  /** The address the page is actually showing, including common lazy-image attributes. */
+  const imageSource = (el: Element): string => {
+    const image = el as HTMLImageElement
+    const raw = image.currentSrc || image.getAttribute('src') || image.getAttribute('data-src')
+      || image.getAttribute('data-lazy-src') || image.getAttribute('data-original')
+      || image.getAttribute('srcset')?.split(',')[0]?.trim().split(/\s+/)[0] || ''
+    if (!raw) return ''
+    try { return new URL(raw, location.href).href } catch { return raw }
+  }
+
+  // `glance` is the default read's short look at the text; anything else that stops early does
+  // so only because the model asked for a max. Either way the cut is said, never silent.
+  const readText = (root: Element, max: number, glance = false): string => {
     const out: string[] = []
     let kept = 0
     let total = 0
@@ -87,31 +115,47 @@ export function pageLib(): void {
       const el = node as HTMLElement
       const tag = el.tagName.toUpperCase()
       if (SKIP.has(tag) || el.getAttribute('aria-hidden') === 'true') return
-      if (el.checkVisibility && !el.checkVisibility()) return
+      // A `display: contents` element has no box, so it reads as invisible; its children decide (MDN's main).
+      if (el.checkVisibility && !el.checkVisibility() && getComputedStyle(el).display !== 'contents') return
       if (tag === 'BR') return push('\n')
       if (tag === 'IMG') {
         const alt = clean(el.getAttribute('alt'))
-        return alt ? push(`![${alt}]`) : undefined
+        const source = imageSource(el)
+        if (!source) return alt ? push(`![${alt}]`) : undefined
+        return push(`![${alt || 'image'}](${source})`)
       }
       if (tag === 'A' && el.hasAttribute('href')) {
-        const label = clean(el.innerText || el.querySelector('img[alt]')?.getAttribute('alt'), 160)
-        return label ? push(`[${label}](${link(el as HTMLAnchorElement)}) `) : undefined
+        const image = el.querySelector('img')
+        const label = clean(el.innerText || image?.getAttribute('alt'), 160)
+        const source = image ? imageSource(image) : ''
+        if (!label && !source) return undefined
+        push(label ? `[${label}](${link(el as HTMLAnchorElement)}) ` : `[image](${link(el as HTMLAnchorElement)}) `)
+        if (source) push(`[image source: ${source}] `)
+        return
       }
       const heading = /^H([1-6])$/.exec(tag)
       const block = BLOCK.has(tag)
       if (block) push('\n')
       if (heading) push(`${'#'.repeat(Number(heading[1]))} `)
+      const at = { out: out.length, kept, total }
       if (tag === 'LI') push('- ')
       const before = total
       for (const child of el.childNodes) walk(child)
       if (el.shadowRoot) for (const child of el.shadowRoot.childNodes) walk(child)
+      // An icon-only menu item says nothing; its bullet would be noise (Wikipedia's tools menu).
+      if (tag === 'LI' && !out.slice(at.out + 1).join('').trim()) {
+        out.length = at.out
+        kept = at.kept
+        total = at.total
+        return
+      }
       // Layout tables are full of empty cells; only one that said something gets a divider.
       if ((tag === 'TD' || tag === 'TH') && total > before && el.nextElementSibling) push(' | ')
       if (block) push('\n')
     }
     walk(root)
     const text = out.join('').replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
-    return total > kept ? `${text}\n[… ${total - kept} more characters: pass a selector to narrow, or a larger max]` : text
+    return total > kept ? `${text}\n[… ${total - kept} more characters${glance ? ': read with focus "text" for all of it' : ': omit max to read all of it'}, or pass a selector to narrow]` : text
   }
 
   const describe = (el: Element): string => {
@@ -137,13 +181,13 @@ export function pageLib(): void {
   }
 
   const readElements = (root: ParentNode, max: number, links: boolean): string => {
-    const all = [...root.querySelectorAll(INTERACTIVE)].filter((el) => (links || el.tagName !== 'A') && visible(el))
+    const all = deepAll(INTERACTIVE, root).filter((el) => (links || el.tagName !== 'A') && visible(el))
     // When there is not room for everything, a form's controls matter more than one more link.
     const controls = all.filter((el) => el.tagName !== 'A')
     const keep = new Set(controls.slice(0, max))
     for (const el of all) if (keep.size < max) keep.add(el)
     const lines = all.filter((el) => keep.has(el)).map(describe)
-    if (all.length > keep.size) lines.push(`[… ${all.length - keep.size} more: pass a selector to narrow]`)
+    if (all.length > keep.size) lines.push(`[… ${all.length - keep.size} more${links ? ': omit max to list all of them' : ': focus "elements" lists all of them'}, or pass a selector to narrow]`)
     return lines.join('\n')
   }
 
@@ -154,7 +198,7 @@ export function pageLib(): void {
       if (el?.isConnected) return el
       // Gone, but if exactly one element is now what that one was, it is the same control re-rendered.
       const heirs = known?.name
-        ? [...document.querySelectorAll(INTERACTIVE)].filter((entry) => entry.tagName === known.tag && visible(entry) && nameOf(entry) === known.name)
+        ? deepAll(INTERACTIVE).filter((entry) => entry.tagName === known.tag && visible(entry) && nameOf(entry) === known.name)
         : []
       if (known && heirs.length === 1) {
         known.el = new WeakRef(heirs[0]!)
@@ -165,13 +209,16 @@ export function pageLib(): void {
     }
     if (target.startsWith('text=')) {
       const want = target.slice(5).trim().toLowerCase()
-      const pool = [...document.querySelectorAll(INTERACTIVE)].filter(visible)
+      const pool = deepAll(INTERACTIVE).filter(visible)
       const named = pool.find((el) => nameOf(el).toLowerCase() === want) ?? pool.find((el) => nameOf(el).toLowerCase().includes(want))
       if (named) return named
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const parent = node.parentElement
-        if (parent && (node.nodeValue ?? '').toLowerCase().includes(want) && visible(parent)) return parent
+      for (const root of [document.body, ...shadowRoots(document)]) {
+        if (!root) continue
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const parent = node.parentElement
+          if (parent && (node.nodeValue ?? '').toLowerCase().includes(want) && visible(parent)) return parent
+        }
       }
       throw new Error(`Nothing on the page says "${target.slice(5).trim()}".`)
     }
@@ -181,6 +228,8 @@ export function pageLib(): void {
     } catch {
       throw new Error(`"${target}" is not a ref (e12), a text= target, or a valid CSS selector.`)
     }
+    // A component's host often matches but has no box of its own; what shows is inside it.
+    if (!matches.some(visible)) matches.push(...shadowRoots(document).flatMap((root) => [...root.querySelectorAll(target)]))
     const el = matches.find(visible) ?? matches[0]
     if (!el) throw new Error(`No element matches ${target}.`)
     return el
@@ -206,12 +255,14 @@ export function pageLib(): void {
       if (!root) return '(The page has no content yet.)'
       const parts: string[] = []
       if (options.focus !== 'elements') {
-        parts.push(readText(root, options.max ?? (options.focus === 'text' ? 20_000 : 6_000)) || '(No readable text.)')
+        // The default read is a glance so the controls stay near the top; focus text reads it all.
+        const glance = options.focus !== 'text' && options.max == null
+        parts.push(readText(root, options.max ?? (glance ? 6_000 : Infinity), glance) || '(No readable text.)')
         if (narrowed) parts.push('(Text is the page\'s main region; selector "body" reads all of it.)')
       }
       if (options.focus !== 'text') {
         const everything = options.focus === 'elements'
-        const elements = readElements(chosen ?? document, everything ? options.max ?? 150 : 40, everything)
+        const elements = readElements(chosen ?? document, everything ? options.max ?? Infinity : 40, everything)
         if (elements) parts.push(`${everything ? '## Elements' : '## Controls'}\n${elements}`)
       }
       return parts.join('\n\n')
@@ -223,6 +274,19 @@ export function pageLib(): void {
       const box = el.getBoundingClientRect()
       if (box.width < 1 || box.height < 1) throw new Error(`${target} is on the page but not visible.`)
       return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+    },
+    /** The element itself, scrolled into view if it shows at all; hidden ones (a file input) too. */
+    element(target: string): Element {
+      const el = find(target)
+      if (visible(el)) scrollIfNeeded(el)
+      return el
+    },
+    /** The element's box in viewport CSS pixels, scrolled into view. */
+    box(target: string): { x: number; y: number; width: number; height: number } {
+      const el = find(target)
+      scrollIfNeeded(el)
+      const box = el.getBoundingClientRect()
+      return { x: box.left, y: box.top, width: box.width, height: box.height }
     },
     has(target: string): boolean {
       try {
@@ -253,9 +317,13 @@ export function pageLib(): void {
       else throw new Error(`${target} is not something that can be typed into.`)
       return 'typed'
     },
-    /** Set-of-Marks: ref badge positions for compositing onto a screenshot (no live-page DOM). */
+    /** Set-of-Marks: where the visible controls' ref badges go on a screenshot (the page is not touched). */
     somMarkers(max = 40): { markers: { ref: string; left: number; top: number }[]; viewportWidth: number } {
-      const markers = [...document.querySelectorAll(INTERACTIVE)].filter(visible).slice(0, max).map((el) => {
+      const onScreen = (el: Element): boolean => {
+        const box = el.getBoundingClientRect()
+        return box.bottom > 0 && box.right > 0 && box.top < window.innerHeight && box.left < window.innerWidth
+      }
+      const markers = deepAll(INTERACTIVE).filter((el) => visible(el) && onScreen(el)).slice(0, max).map((el) => {
         const box = el.getBoundingClientRect()
         return { ref: refOf(el), left: Math.max(0, box.left), top: Math.max(0, box.top) }
       })

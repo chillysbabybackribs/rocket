@@ -11,7 +11,7 @@ import { failureResult, textResult, type Tool } from './registry.ts'
 const MAX_REFERENCES = 4
 const ASPECTS: Aspect[] = ['square', 'landscape', 'portrait']
 
-const DESCRIPTION = `Make a new picture with Codex's image generation, from words alone or from reference pictures, and save it as a file. Use it only when the user asks for a picture to be made or a generative edit; to crop, zoom, resize or inspect a picture, use ordinary image tools instead, and never regenerate a picture to "improve" it. It takes about 20 seconds, spends the user's Codex image limit, and fails with a sentence saying when that limit resets. Answers with the saved file's path (and shows it on the library shelf as made by Codex); read the file or open it from the library to look at it.`
+const DESCRIPTION = 'Codex image generation to a file (~20s, uses Codex image quota). Only when the user wants a new picture or generative edit — not crop, zoom, resize or inspect. Returns saved path; read or open from library.'
 
 export function imageTools(runner: () => ImageRunner): Tool[] {
   return [{
@@ -20,11 +20,11 @@ export function imageTools(runner: () => ImageRunner): Tool[] {
     inputSchema: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'What the picture should show: subject, style, light, and anything it must not contain.' },
-        aspect: { type: 'string', enum: ASPECTS, description: 'The picture\'s shape. Leave out to let Codex choose.' },
+        prompt: { type: 'string', description: 'Subject, style, lighting, exclusions.' },
+        aspect: { type: 'string', enum: ASPECTS, description: 'Shape; omit to let Codex choose.' },
         reference_images: {
-          type: 'array', items: { type: 'string' }, maxItems: MAX_REFERENCES,
-          description: `Absolute paths of pictures Codex should look at first, to edit them or follow their look; at most ${MAX_REFERENCES}.`
+          type: 'array', items: { type: 'string' },
+          description: `Absolute paths for edit/style reference (at most ${MAX_REFERENCES}).`
         }
       },
       required: ['prompt'], additionalProperties: false

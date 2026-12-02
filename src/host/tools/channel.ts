@@ -3,7 +3,8 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { PROVIDERS, type ProviderId } from '../../shared/types.ts'
 import { recordOf, stringOf } from '../json.ts'
-import type { ToolRegistry } from './registry.ts'
+import { EMPTY_TOOL_SETTINGS, effectiveState, type ToolSettings } from '../../shared/tool-settings.ts'
+import { failureResult, type ToolRegistry } from './registry.ts'
 
 // How every provider reaches the app's tools: one MCP server on loopback, speaking the
 // streamable HTTP transport with plain JSON answers (no streams, no server-held sessions).
@@ -23,6 +24,11 @@ const BODY_LIMIT = 4_000_000
 /** The key of a URL that is shared by every chat of a provider. */
 export const SHARED = 'shared'
 
+/** The key each provider's CLI reads in a tool's `_meta` to load that tool upfront instead of on demand. */
+const ALWAYS_LOAD: Partial<Record<ProviderId, string>> = { claude: 'anthropic/alwaysLoad', antigravity: 'antigravity/alwaysLoad' }
+
+export type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown>; _meta?: Record<string, unknown> }
+
 type JsonRpcMessage = { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
 
 export class ToolChannel {
@@ -36,7 +42,11 @@ export class ToolChannel {
     /** Where the port and secret are kept between runs; null keeps nothing. */
     private readonly stateFile: string | null,
     /** The one chat a provider is answering right now, for calls that arrive on its SHARED URL. */
-    private readonly runningChat: (provider: ProviderId) => string | null = () => null
+    private readonly runningChat: (provider: ProviderId) => string | null = () => null,
+    /** Which tools each provider is offered (shared/tool-settings.ts). Every tool is On when this is left out. */
+    private readonly settings: () => ToolSettings = () => EMPTY_TOOL_SETTINGS,
+    /** How many turns a provider is answering now, to tell a shared URL's caller apart. */
+    private readonly runningCount: (provider: ProviderId) => number = () => 1
   ) {}
 
   async start(): Promise<void> {
@@ -68,9 +78,35 @@ export class ToolChannel {
   }
 
   /** Tie a key that was handed out before its chat existed to that chat. */
-  /** The tools served here, as `tools/list` gives them. */
-  list(): { name: string; description: string; inputSchema: Record<string, unknown> }[] {
-    return this.registry.list().map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+  /**
+   * The tools a provider is told about in words, for one whose CLI leaves them out of the prompt:
+   * every tool when no provider is named, otherwise those it must look up (deferred ones).
+   */
+  list(provider?: ProviderId): { name: string; description: string; inputSchema: Record<string, unknown> }[] {
+    const tools = this.registry.list().filter(({ name }) => !provider || effectiveState(this.settings(), provider, name) === 'defer')
+    return tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+  }
+
+  /**
+   * What `tools/list` holds for a provider: its Off tools are left out, and each On tool is marked
+   * always-loaded where the provider's CLI defers by default, so Deferred is the only way a tool
+   * is one lookup away.
+   */
+  served(provider: ProviderId): ToolSpec[] {
+    const settings = this.settings()
+    const flag = ALWAYS_LOAD[provider]
+    const specs: ToolSpec[] = []
+    for (const { name, description, inputSchema } of this.registry.list()) {
+      const state = effectiveState(settings, provider, name)
+      if (state === 'off') continue
+      specs.push({ name, description, inputSchema, ...(flag && state === 'on' ? { _meta: { [flag]: true } } : {}) })
+    }
+    return specs
+  }
+
+  /** Whether any tool is deferred for a provider, which is when its CLI has to be let defer. */
+  defers(provider: ProviderId): boolean {
+    return this.registry.list().some(({ name }) => effectiveState(this.settings(), provider, name) === 'defer')
   }
 
   bind(key: string, chatId: string): void {
@@ -108,19 +144,20 @@ export class ToolChannel {
     }
     const key = decodeURIComponent(match[3]!)
     const chatId = key === SHARED ? this.runningChat(provider) : this.bound.get(key) ?? key
+    const ambiguous = key === SHARED && chatId === null && this.runningCount(provider) > 1
     const messages = (Array.isArray(parsed) ? parsed : [parsed]) as JsonRpcMessage[]
     const answers: unknown[] = []
     for (const message of messages) {
       // A message without an id is a notification, and one without a method is a reply: neither is answered.
       if (message?.id === undefined || message.id === null || typeof message.method !== 'string') continue
-      answers.push({ jsonrpc: '2.0', id: message.id, ...(await this.answer(message.method, recordOf(message.params), provider, chatId)) })
+      answers.push({ jsonrpc: '2.0', id: message.id, ...(await this.answer(message.method, recordOf(message.params), provider, chatId, ambiguous)) })
     }
     if (!answers.length) return void response.writeHead(202).end()
     send(response, 200, Array.isArray(parsed) ? answers : answers[0])
   }
 
   private async answer(
-    method: string, params: Record<string, unknown>, provider: ProviderId, chatId: string | null
+    method: string, params: Record<string, unknown>, provider: ProviderId, chatId: string | null, ambiguous = false
   ): Promise<{ result: unknown } | { error: { code: number; message: string } }> {
     switch (method) {
       case 'initialize': {
@@ -138,11 +175,19 @@ export class ToolChannel {
       case 'tools/list':
         return {
           result: {
-            tools: this.list()
+            tools: this.served(provider)
           }
         }
-      case 'tools/call':
-        return { result: await this.registry.call(stringOf(params.name), recordOf(params.arguments), { provider, chatId }) }
+      case 'tools/call': {
+        const name = stringOf(params.name)
+        if (effectiveState(this.settings(), provider, name) === 'off') {
+          return { result: failureResult('TOOL_OFF', `The tool "${name}" is turned off in Rocket's Tool usage settings. Say so to the user instead of retrying, and use another tool or ask them to turn it back on.`) }
+        }
+        // A shared URL cannot say which chat is calling while two of the provider's turns run, and a
+        // tool that guessed would act on the wrong folder, tab or notes.
+        if (ambiguous) return { result: failureResult('AMBIGUOUS_CHAT', `Rocket cannot tell which chat called "${name}" because ${provider} is answering in more than one chat at once. Try again when only one is running, or tell the user.`, 'runner') }
+        return { result: await this.registry.call(name, recordOf(params.arguments), { provider, chatId }) }
+      }
       default:
         return { error: { code: -32601, message: `Method not found: ${method}` } }
     }

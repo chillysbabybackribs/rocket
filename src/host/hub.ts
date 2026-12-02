@@ -1,16 +1,17 @@
+import { presentationText } from '../shared/presentation.ts'
 import { isSearchUrl, webReadProblem } from '../shared/web-evidence.ts'
 import { randomUUID } from 'node:crypto'
 import { validateAttachments, type ProviderAttachment } from './attachments.ts'
-import type { Chat, ChatSnapshot, OlderTurns, GoalRole, HostEvent, Attachment, GeneratedImageSource, ImageAttachment, MessageDraft, Item, ModelInfo, ProviderId, QueuedMessage, Turn, TurnTokens, UsageSnapshot , TurnSources } from '../shared/types.ts'
-import { isFileAttachment } from '../shared/types.ts'
+import type { Chat, ChatSnapshot, ChatSummary, OlderTurns, GoalRole, HostEvent, Attachment, GeneratedImageSource, ImageAttachment, MessageDraft, Item, ModelInfo, ProviderId, QueuedMessage, Turn, UsageSnapshot , TurnSources } from '../shared/types.ts'
 import { buildHandoff, type Handoff, type MissedTurn } from './handoff.ts'
 import { messageOf, oneLine } from './json.ts'
-import { describeTokens } from './journal.ts'
 import type { ProviderAdapter, RunResult, TurnSink, UnpromptedTurn } from './providers/provider.ts'
 import { unavailableUsage } from './providers/provider.ts'
-import { pageKey, sourcesNotice, turnSources } from '../shared/sources.ts'
+import { pageKey, turnSources } from '../shared/sources.ts'
 import { publicTurn, type Store, type StoredTurn } from './store.ts'
 import type { Working } from './teamwork.ts'
+import { EMPTY_REPLY_ERROR, EMPTY_REPLY_RECOVERY, EMPTY_UNPROMPTED_ERROR, hasUserFacingOutput, plainText, steerText, timedTool, type TurnTiming, withoutOutput } from './hub-utils.ts'
+export { describeTiming, plainText, steerText, withoutOutput, type TurnTiming } from './hub-utils.ts'
 
 // The chat itself. The hub owns every conversation in the store and lends each turn to whichever
 // provider the user picked for that message. A provider's session is resumed where it left off
@@ -19,31 +20,9 @@ import type { Working } from './teamwork.ts'
 const USAGE_REUSE_MS = 60_000
 const MODELS_REUSE_MS = 10 * 60_000
 
-/** How long a turn took to show something, measured from the moment the message was sent, and what it cost. */
-export type TurnTiming = {
-  chatId: string
-  provider: ProviderId
-  model: string | null
-  status: Turn['status']
-  /** Why a failed turn failed. */
-  error: string | null
-  /** To the provider's first sign of life: a session, a model, an item. */
-  firstEventMs: number | null
-  /** To the first reasoning or reply text the user could read. */
-  firstTextMs: number | null
-  totalMs: number
-  tokens: TurnTokens | null
-}
-
-export function describeTiming(timing: TurnTiming): string {
-  const ms = (value: number | null): string => (value === null ? 'none' : `${Math.round(value)}ms`)
-  return `turn ${timing.provider}${timing.model ? ` (${timing.model})` : ''} ${timing.status}: `
-    + `first event ${ms(timing.firstEventMs)}, first text ${ms(timing.firstTextMs)}, total ${(timing.totalMs / 1000).toFixed(1)}s`
-    + (timing.tokens ? `; ${describeTokens(timing.tokens)}` : '')
-}
 
 type Question = Extract<Item, { type: 'question' }>
-type Queued = QueuedMessage & { model: string | null }
+type Queued = QueuedMessage & { model: string | null; orchestrate?: boolean; effort?: string | null }
 /** Words sent into a running turn that its model has not read yet. */
 type Taking = Queued & { turnId: string }
 
@@ -51,19 +30,12 @@ function takenItem(entry: Taking): Item {
   return { type: 'user', id: entry.id, turnId: entry.turnId, text: entry.text, steer: true }
 }
 
-/**
- * What a provider is told with words the user added mid-turn. Without the second sentence a
- * model stops to say "Got it", which the user does not want.
- */
-export function steerText(text: string): string {
-  return `[The user sent this while you were working. Take it into account from here on and carry on with the task; do not stop to acknowledge it.]\n\n${text}`
-}
 
 type LiveTurn = {
   turn: StoredTurn
   adapter: ProviderAdapter
   /** `performance.now()` at the send, and at the two marks `TurnTiming` reports. */
-  clock: { sent: number; firstEvent: number | null; firstText: number | null }
+  clock: { sent: number; assembled: number | null; firstEvent: number | null; firstText: number | null }
   /** Items as they stand right now, deltas applied; the store gets them when they settle. */
   items: Map<string, Item>
   /** The pages the app saw the turn open, in order, for its sources record at the end. */
@@ -74,6 +46,7 @@ type LiveTurn = {
 }
 
 type ImageItem = Extract<Item, { type: 'image' }>
+
 
 export class Hub {
   private closing = false
@@ -94,9 +67,10 @@ export class Hub {
     private readonly onTiming: (timing: TurnTiming) => void = () => {},
     /**
      * A few lines about the app's state to put ahead of the user's message, or null for none.
-     * `fresh` says the provider's session is new and has been told nothing yet.
+     * `fresh` says the provider's session is new and has been told nothing yet; `turn` is the turn
+     * being started, and whether the user sent it to be orchestrated.
      */
-    private readonly context: ((chatId: string, provider: ProviderId, fresh: boolean) => Promise<string | null>) | null = null,
+    private readonly context: ((chatId: string, provider: ProviderId, fresh: boolean, turn: { id: string; orchestrate: boolean }) => Promise<string | null>) | null = null,
     private readonly resolveAttachments: (ids: string[]) => ProviderAttachment[] = () => [],
     /** Keep Rocket's own copy of a picture a provider made, stored like an attachment. */
     private readonly saveImage: (source: GeneratedImageSource, caption: string) => Promise<ImageAttachment> =
@@ -112,6 +86,20 @@ export class Hub {
   runningChat(provider: ProviderId): string | null {
     const chats = [...this.live.values()].filter((live) => live.turn.provider === provider)
     return chats.length === 1 ? chats[0]!.turn.chatId : null
+  }
+
+  /** How many turns a provider is answering at once; more than one makes a shared tool URL ambiguous. */
+  runningCount(provider: ProviderId): number {
+    return [...this.live.values()].filter((live) => live.turn.provider === provider).length
+  }
+
+  /** Drop a provider's cached conversations and account data when its authentication changes. */
+  resetProvider(provider: ProviderId): void {
+    if (this.runningCount(provider)) throw new Error(`Finish the current ${provider} turn before changing its credentials.`)
+    for (const chat of this.store.listChats()) this.adapters[provider].forget(chat.id)
+    this.store.clearSessions(provider)
+    this.usageCache.delete(provider)
+    this.modelCache.delete(provider)
   }
 
   /** Every turn in flight, with what it was asked and the files it has edited so far. */
@@ -157,9 +145,10 @@ export class Hub {
     })
   }
 
-  createChat(cwd: string, title = 'New chat'): Chat {
+  /** A chat with a `parentId` is a worker's, kept out of the history. */
+  createChat(cwd: string, title = 'New chat', parentId: string | null = null): Chat {
     const now = Date.now()
-    const chat: Chat = { id: randomUUID(), title, cwd, lastProvider: null, createdAt: now, updatedAt: now }
+    const chat: Chat = { id: randomUUID(), title, cwd, lastProvider: null, createdAt: now, updatedAt: now, ...(parentId ? { parentId } : {}) }
     this.store.createChat(chat)
     this.emit({ type: 'chat', chat })
     return chat
@@ -174,9 +163,13 @@ export class Hub {
 
   /** The output `withoutOutput` left out of a page: from the turn in flight when it is the live one's. */
   itemOutput(chatId: string, itemId: string): string {
+    return this.toolItem(chatId, itemId).output
+  }
+
+  toolItem(chatId: string, itemId: string): Extract<Item, { type: 'tool' }> {
     const item = this.live.get(chatId)?.items.get(itemId) ?? this.store.item(chatId, itemId)
     if (item?.type !== 'tool') throw new Error('That step is no longer in this chat.')
-    return item.output
+    return item
   }
 
   openChat(chatId: string): ChatSnapshot {
@@ -204,6 +197,27 @@ export class Hub {
     return next
   }
 
+  /** Retitle a chat. Its place in the history stays: renaming is not activity. */
+  renameChat(chatId: string, title: string): Chat {
+    const chat = this.requireChat(chatId)
+    const name = oneLine(title, 200)
+    if (!name) throw new Error('Give the chat a title, or press Escape to keep the old one.')
+    const next = { ...chat, title: name }
+    this.store.updateChat(next)
+    this.emit({ type: 'chat', chat: next })
+    return next
+  }
+
+  /** The history's preview of a chat. A turn in flight holds a newer answer than the store does. */
+  chatSummary(chatId: string): ChatSummary {
+    this.requireChat(chatId)
+    const stored = this.store.chatSummary(chatId)
+    const live = this.live.get(chatId)
+    const streaming = live ? [...live.items.values()].findLast((item) => (item.type === 'assistant' && item.text.trim()) || (item.type === 'presentation' && item.view.kind === 'answer')) : undefined
+    const reply = streaming?.type === 'assistant' ? streaming.text : streaming?.type === 'presentation' ? presentationText(streaming.view) : stored.lastReply
+    return { ...stored, lastReply: reply === null ? null : oneLine(plainText(reply), 1500) }
+  }
+
   async deleteChat(chatId: string): Promise<void> {
     this.queues.delete(chatId)
     this.taking.delete(chatId)
@@ -217,11 +231,10 @@ export class Hub {
    * Start a turn and return its id; its progress and end arrive as events. A goal's turns carry
    * their `goalRole`, and their message is the app's, so it does not name the chat.
    */
-  send(chatId: string, provider: ProviderId, model: string | null, text: string, goalRole: GoalRole | null = null, attachments: Attachment[] = []): string {
+  send(chatId: string, provider: ProviderId, model: string | null, text: string, goalRole: GoalRole | null = null, attachments: Attachment[] = [], orchestrate = false, effort: string | null = null): string {
     const message = text.trim()
     if (!message && !attachments.length) throw new Error('There is nothing to send')
     validateAttachments(attachments)
-    if (attachments.some(each => !isFileAttachment(each)) && provider === 'antigravity') throw new Error('Antigravity cannot receive images yet. Choose Claude, Codex or Cursor.')
     if (this.live.has(chatId)) throw new Error('This chat is still answering the last message')
     const chat = this.requireChat(chatId)
     const adapter = this.adapters[provider]
@@ -243,11 +256,12 @@ export class Hub {
       startedAt: Date.now(),
       endedAt: null
     })
-    const clock = { sent: performance.now(), firstEvent: null, firstText: null }
+    const clock = { sent: performance.now(), assembled: null, firstEvent: null, firstText: null }
     const live: LiveTurn = { turn, adapter, clock, items: new Map(), opened: [], stopRequested: false, saving: [] }
     this.live.set(chatId, live)
 
-    const named = chat.lastProvider === null && goalRole === null
+    // A worker's chat keeps the title its card gave it, not the worker prompt's first words.
+    const named = chat.lastProvider === null && goalRole === null && !chat.parentId
     const updated: Chat = {
       ...chat,
       title: named ? oneLine(message || attachments[0]?.name || 'Attachments', 60) : chat.title,
@@ -259,7 +273,7 @@ export class Hub {
     this.emit({ type: 'turn', turn: publicTurn(turn) })
     this.putItem(live, { type: 'user', id: `${turn.id}:user`, turnId: turn.id, text: message, ...(attachments.length ? { attachments } : {}) })
 
-    void this.runTurn(live, updated.cwd, message, model, session.sessionId, handoff, attachments)
+    void this.runTurn(live, updated.cwd, message, model, session.sessionId, handoff, attachments, orchestrate, effort)
     return turn.id
   }
 
@@ -268,24 +282,23 @@ export class Hub {
    * that turn when the provider answering is the one picked and can take it; otherwise, or when
    * messages are already waiting (they keep their order), it waits for the turn to end.
    */
-  async post(chatId: string, provider: ProviderId, model: string | null, text: string, attachments: Attachment[] = []): Promise<void> {
+  async post(chatId: string, provider: ProviderId, model: string | null, text: string, attachments: Attachment[] = [], orchestrate = false, effort: string | null = null): Promise<void> {
     const message = text.trim()
     if (!message && !attachments.length) throw new Error('There is nothing to send')
     validateAttachments(attachments)
-    if (attachments.some(each => !isFileAttachment(each)) && provider === 'antigravity') throw new Error('Antigravity cannot receive images yet. Choose Claude, Codex or Cursor.')
     const live = this.live.get(chatId)
     if (!live) {
       if (this.queues.get(chatId)?.length) {
-        this.enqueue(chatId, provider, model, message, attachments)
+        this.enqueue(chatId, provider, model, message, attachments, orchestrate, effort)
         return
       }
-      this.send(chatId, provider, model, message, null, attachments)
+      this.send(chatId, provider, model, message, null, attachments, orchestrate, effort)
       return
     }
     const steerable = !attachments.length && live.turn.provider === provider && live.turn.goalRole === null && !live.stopRequested
       && !this.queues.get(chatId)?.length && live.adapter.steer
     if (!steerable) {
-      this.enqueue(chatId, provider, model, message, attachments)
+      this.enqueue(chatId, provider, model, message, attachments, orchestrate, effort)
       return
     }
     // Shown as on its way until the provider says the model has read it; it enters the turn there.
@@ -293,7 +306,7 @@ export class Hub {
     this.setTaking(chatId, [...this.taking.get(chatId) ?? [], entry])
     const steered = await live.adapter.steer!(chatId, steerText(message), () => this.taken(chatId, entry.id)).catch(() => false)
     if (steered || !this.dropTaking(chatId, entry.id)) return
-    this.enqueue(chatId, provider, model, message, attachments)
+    this.enqueue(chatId, provider, model, message, attachments, orchestrate, effort)
   }
 
   /** The model has read words sent into its turn: they join the transcript at this point. */
@@ -319,13 +332,12 @@ export class Hub {
   }
 
   /** Hold a message until the chat's turn in flight has ended, then send it; sent at once when none is running. */
-  enqueue(chatId: string, provider: ProviderId, model: string | null, text: string, attachments: Attachment[] = []): void {
+  enqueue(chatId: string, provider: ProviderId, model: string | null, text: string, attachments: Attachment[] = [], orchestrate = false, effort: string | null = null): void {
     this.requireChat(chatId)
     const queue = this.queues.get(chatId) ?? []
     const combined = [...queue.flatMap(entry => entry.attachments ?? []), ...attachments]
     validateAttachments(combined)
-    if (combined.some(each => !isFileAttachment(each)) && provider === 'antigravity') throw new Error('Images are waiting in this chat. Choose Claude, Codex or Cursor to send them.')
-    queue.push({ id: randomUUID(), provider, model, text, ...(attachments.length ? { attachments } : {}) })
+    queue.push({ id: randomUUID(), provider, model, text, ...(attachments.length ? { attachments } : {}), ...(orchestrate ? { orchestrate } : {}), ...(effort ? { effort } : {}) })
     this.setQueue(chatId, queue)
     if (!this.live.has(chatId)) this.drain(chatId)
   }
@@ -372,7 +384,7 @@ export class Hub {
     this.setQueue(chatId, [])
     const last = queue.at(-1)!
     try {
-      this.send(chatId, last.provider, last.model, queue.map((entry) => entry.text).join('\n\n'), null, queue.flatMap(entry => entry.attachments ?? []))
+      this.send(chatId, last.provider, last.model, queue.map((entry) => entry.text).join('\n\n'), null, queue.flatMap(entry => entry.attachments ?? []), last.orchestrate === true, last.effort ?? null)
     } catch {
       // Left waiting where the user can see it, take it back, or have it go with the next turn's end.
       if (this.store.chat(chatId)) this.setQueue(chatId, queue)
@@ -410,6 +422,15 @@ export class Hub {
     if (!live) return null
     this.putItem(live, make(live.turn.id))
     return live.turn.id
+  }
+
+  /** Replace an item the app added, whether its turn is still running or over (a worker's card finishing late). */
+  updateItem(chatId: string, item: Item): void {
+    const live = this.live.get(chatId)
+    if (live?.turn.id === item.turnId) { this.putItem(live, item); return }
+    if (!this.store.chat(chatId)) return
+    this.store.putItem(chatId, item)
+    this.emit({ type: 'item', chatId, item })
   }
 
   /** The question asked in the chat's turn in flight, if there is one. */
@@ -505,7 +526,9 @@ export class Hub {
     model: string | null,
     sessionId: string | null,
     handoff: Handoff | null,
-    attachments: Attachment[] = []
+    attachments: Attachment[] = [],
+    orchestrate = false,
+    effort: string | null = null
   ): Promise<void> {
     const { turn, adapter } = live
     const { chatId, provider } = turn
@@ -516,18 +539,16 @@ export class Hub {
     try {
       // The provider is sent the message with the app's context ahead of it; the transcript keeps the message as typed.
       // With nothing to ask, the provider is started in the same tick as the send.
-      // The last reply's unopened citations are named ahead of the message, whoever answers next.
-      const notice = sourcesNotice(this.store.lastSettledTurn(chatId)?.sources ?? null)
       const { context } = this
       const assemble = (lines: string | null): string => {
-        const head = [notice, lines].filter(Boolean).join('\n\n')
-        return head ? `${head}\n\n${text}` : text
+        return lines ? `${lines}\n\n${text}` : text
       }
-      const told = async (fresh: boolean): Promise<string> => assemble(context ? await context(chatId, provider, fresh).catch(() => null) : null)
+      const told = async (fresh: boolean): Promise<string> => assemble(context ? await context(chatId, provider, fresh, { id: turn.id, orchestrate }).catch(() => null) : null)
       const resolved = (history: Handoff | null): ProviderAttachment[] => this.resolveAttachments([...new Set([...attachments, ...(history?.attachments ?? []).toReversed()].map(image => image.id))])
       const first = context ? await told(session.id === null) : assemble(null)
+      live.clock.assembled ??= performance.now()
       result = live.stopRequested ? { status: 'interrupted' }
-        : await adapter.run({ chatId, turnId: turn.id, cwd, sessionId: session.id, model, text: first, handoff, attachments: resolved(handoff) }, sink)
+        : await adapter.run({ chatId, turnId: turn.id, cwd, sessionId: session.id, model, effort, text: first, handoff, attachments: resolved(handoff) }, sink)
       if (result.sessionLost && !live.stopRequested) {
         // The provider dropped its session: start a new one and hand over the whole chat.
         this.store.setSession(chatId, provider, { sessionId: null, seenTurnSeq: 0 })
@@ -536,7 +557,18 @@ export class Hub {
         turn.handoffTurns = full?.turns ?? 0
         const retry = await told(true)
         result = live.stopRequested ? { status: 'interrupted' }
-          : await adapter.run({ chatId, turnId: turn.id, cwd, sessionId: null, model, text: retry, handoff: full, attachments: resolved(full) }, sink)
+          : await adapter.run({ chatId, turnId: turn.id, cwd, sessionId: null, model, effort, text: retry, handoff: full, attachments: resolved(full) }, sink)
+      }
+      if (result.status === 'completed' && !live.stopRequested && !hasUserFacingOutput(live.items.values())) {
+        // Some CLIs can report a successful turn after tools or reasoning without ever emitting a
+        // reply. Give the same warm session one explicit chance to finish instead of silently
+        // settling an empty turn.
+        const recovery = `${await told(false)}\n\n${EMPTY_REPLY_RECOVERY}`
+        result = await adapter.run({ chatId, turnId: turn.id, cwd, sessionId: session.id, model, effort, text: recovery, handoff: null, attachments: resolved(null) }, sink)
+        if (result.status === 'completed' && !hasUserFacingOutput(live.items.values())) {
+          this.putItem(live, { type: 'notice', id: `${turn.id}:empty-reply`, turnId: turn.id, text: EMPTY_REPLY_ERROR, tone: 'error' })
+          result = { status: 'failed', error: EMPTY_REPLY_ERROR }
+        }
       }
     } catch (error) {
       result = { status: 'failed', error: messageOf(error) }
@@ -560,7 +592,7 @@ export class Hub {
       id: randomUUID(), chatId, provider, model: null, status: 'running', error: null,
       handoffTurns: 0, goalRole: null, changes: null, tokens: null, sources: null, startedAt: Date.now(), endedAt: null
     })
-    const live: LiveTurn = { turn, adapter, clock: { sent: performance.now(), firstEvent: null, firstText: null }, items: new Map(), opened: [], stopRequested: false, saving: [] }
+    const live: LiveTurn = { turn, adapter, clock: { sent: performance.now(), assembled: null, firstEvent: null, firstText: null }, items: new Map(), opened: [], stopRequested: false, saving: [] }
     this.live.set(chatId, live)
     const updated: Chat = { ...chat, lastProvider: provider, updatedAt: Date.now() }
     this.store.updateChat(updated)
@@ -594,6 +626,8 @@ export class Hub {
     return {
       item: (item) => {
         mark(readable(item) && 'text' in item && item.text.length > 0)
+        // The user does not want a model's todo list shown anywhere, so plans are not kept.
+        if (item.type === 'plan') return
         if (item.type === 'image' && item.source) this.keepImage(live, item)
         else this.putItem(live, item)
       },
@@ -651,8 +685,13 @@ export class Hub {
         this.emitQueue(chatId)
       } else for (const entry of unread) this.putItem(live, takenItem(entry))
     }
+    if (result.status === 'completed' && !hasUserFacingOutput(live.items.values())) {
+      // Unprompted work has no recovery message to send, but it must still leave a visible result.
+      this.putItem(live, { type: 'notice', id: `${turn.id}:empty-reply`, turnId: turn.id, text: EMPTY_UNPROMPTED_ERROR, tone: 'error' })
+      result = { status: 'failed', error: EMPTY_UNPROMPTED_ERROR }
+    }
     // What the reply cited against what the turn opened; a stopped turn's reply still cited.
-    turn.sources = turnSources(live.opened, [...live.items.values()].flatMap((item) => (item.type === 'assistant' ? [item.text] : [])))
+    turn.sources = turnSources(live.opened, [...live.items.values()].flatMap((item) => (item.type === 'assistant' ? [item.text] : item.type === 'presentation' ? [presentationText(item.view)] : [])))
     turn.status = live.stopRequested && result.status !== 'completed' ? 'interrupted' : result.status
     turn.error = turn.status === 'failed' ? result.error ?? 'The turn failed' : null
     turn.endedAt = Date.now()
@@ -662,7 +701,7 @@ export class Hub {
     // A failed turn that got as far as a reply or a tool call was taken: handing it over again
     // later would give the provider its own turn back as someone else's.
     const taken = turn.status !== 'failed'
-      || [...live.items.values()].some((item) => item.type === 'assistant' || item.type === 'reasoning' || item.type === 'tool')
+      || [...live.items.values()].some((item) => item.type === 'assistant' || item.type === 'reasoning' || item.type === 'tool' || item.type === 'presentation')
     if (taken) this.store.setSession(chatId, provider, { sessionId, seenTurnSeq: turn.seq })
     this.live.delete(chatId)
     const finished = publicTurn(turn)
@@ -678,6 +717,7 @@ export class Hub {
       error: turn.error,
       firstEventMs: clock.firstEvent === null ? null : clock.firstEvent - clock.sent,
       firstTextMs: clock.firstText === null ? null : clock.firstText - clock.sent,
+      contextMs: clock.assembled === null ? null : clock.assembled - clock.sent,
       totalMs: performance.now() - clock.sent,
       tokens: turn.tokens
     })
@@ -691,7 +731,7 @@ export class Hub {
     const locate = (id: string): string | null => {
       try { return this.resolveAttachments([id])[0]?.path ?? null } catch { return null }
     }
-    return buildHandoff(missed, undefined, this.store.chat(chatId)?.cwd ?? null, locate)
+    return buildHandoff(missed, undefined, this.store.chat(chatId)?.cwd ?? null, locate, chatId)
   }
 
   private releaseTurnWaiters(chatId: string, turn: Turn): void {
@@ -744,6 +784,8 @@ export class Hub {
       const before = live.items.get(item.id)
       item = { ...item, startedAt: before?.type === 'image' && before.startedAt !== undefined ? before.startedAt : Date.now() }
     }
+    // Every tool call's start and finish are stamped here, so one clock times all providers' calls.
+    if (item.type === 'tool') item = timedTool(live.items.get(item.id), item, Date.now())
     // Providers may return textual failures without an error flag. Apply the same evidence
     // check to every adapter; empty output, search pages and challenges prove no source read.
     if (item.type === 'tool' && item.kind === 'web' && item.status === 'done' && pageKey(item.label) && !isSearchUrl(item.label)) {
@@ -770,14 +812,4 @@ export class Hub {
     if (!chat) throw new Error('That chat no longer exists')
     return chat
   }
-}
-
-/**
- * A finished tool call as a page for the window carries it: without its output, which is most of
- * a long chat's bytes and shows only when the step is opened. `outputLength` says there is some.
- */
-export function withoutOutput(item: Item): Item {
-  return item.type === 'tool' && item.status !== 'running' && item.output.length > 0
-    ? { ...item, output: '', outputLength: item.output.length }
-    : item
 }

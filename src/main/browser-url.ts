@@ -1,9 +1,13 @@
 // What the address field's text means, and how hidden browser views are kept out of sight.
 
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { resolve, dirname } from 'node:path'
 import type { BrowserWindow, Rectangle, WebContentsView } from 'electron'
 
 /** Default home page for new tabs and when the last tab is closed. */
-export const NEW_TAB_URL = 'https://www.google.com/'
+export const NEW_TAB_URL = process.env.ELECTRON_RENDERER_URL
+  ? new URL('newtab.html', process.env.ELECTRON_RENDERER_URL.replace(/\/?$/, '/')).href
+  : pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), '../renderer/newtab.html')).href
 export const BROWSER_PARTITION = 'persist:browser'
 /** Behind pages before they paint; matches `.browser-stage` in the renderer. */
 export const PAGE_BACKGROUND = '#141518'
@@ -15,7 +19,6 @@ export function isBlankTabUrl(url: string): boolean {
 
 /** Home or blank tabs: omit from reopen-closed and browsing history. */
 export function isNewTabUrl(url: string): boolean {
-  // Google's home page may come back with tracking parameters added; a search has a path.
   return isBlankTabUrl(url) || url.replace(/[?#].*$/, '') === NEW_TAB_URL
 }
 
@@ -25,6 +28,30 @@ export function isAddress(input: string): boolean {
   if (/^(https?|file|about):/i.test(text)) return true
   if (/^localhost(:\d+)?(\/|$)/i.test(text) || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/|$)/.test(text)) return true
   return !/\s/.test(text) && /^[^\s/]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(text)
+}
+
+/**
+ * Whether a tab already shows the document a read would navigate to. Hash is ignored (same
+ * document); path and query must match. Used to read the live DOM without reloading, which
+ * avoids rate limits and keeps the user's session on the page they opened.
+ */
+export function sameBrowserDocument(current: string, requested: string): boolean {
+  if (isBlankTabUrl(current)) return false
+  const target = toUrl(requested)
+  if (!target) return false
+  try {
+    const here = new URL(current)
+    const there = new URL(target)
+    if (here.protocol !== there.protocol || here.host !== there.host) return false
+    const norm = (path: string): string => {
+      const trimmed = path.replace(/\/$/, '')
+      return trimmed || '/'
+    }
+    if (norm(here.pathname) !== norm(there.pathname)) return false
+    return here.search === there.search
+  } catch {
+    return false
+  }
 }
 
 /** A typed address or a search: bare words go to a search engine, hosts get a scheme. */
@@ -84,8 +111,8 @@ export function completeAddress(typed: string, pages: Iterable<VisitedPage>, now
 // Either way a view is added to the window once and never removed and re-added.
 const INVISIBLE = process.env.ROCKET_BROWSER_HIDE !== 'park'
 
-export function conceal(window: BrowserWindow, view: WebContentsView): void {
-  if (INVISIBLE) {
+export function conceal(window: BrowserWindow, view: WebContentsView, keepAlive = false): void {
+  if (INVISIBLE && !keepAlive) {
     view.setVisible(false)
     return
   }
@@ -95,8 +122,11 @@ export function conceal(window: BrowserWindow, view: WebContentsView): void {
 }
 
 export function reveal(view: WebContentsView, bounds: Rectangle): void {
-  view.setBounds(bounds)
-  if (INVISIBLE) view.setVisible(true)
+  const current = view.getBounds()
+  if (current.x !== bounds.x || current.y !== bounds.y || current.width !== bounds.width || current.height !== bounds.height) {
+    view.setBounds(bounds)
+  }
+  if (INVISIBLE && !view.getVisible()) view.setVisible(true)
 }
 
 /** The languages pages are told the user reads. Electron's default repeats "en". */

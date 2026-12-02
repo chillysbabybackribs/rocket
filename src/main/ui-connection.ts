@@ -1,7 +1,6 @@
 import { nativeSurfaceKind } from './native-layers.ts'
+import { resolveDevToolsBrowserEndpoint } from './devtools-endpoint.ts'
 import { app, WebContentsView, type BrowserWindow, type WebContents } from 'electron'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import type { LiveUiConnection } from '../shared/types.ts'
 
 // Chromium chooses a loopback port at startup. Main identifies its own surfaces by target id,
@@ -16,13 +15,12 @@ async function targetId(contents: WebContents): Promise<string> {
 }
 
 export async function liveUiConnection(window: BrowserWindow): Promise<LiveUiConnection> {
-  const [port, path] = (await readFile(join(app.getPath('userData'), 'DevToolsActivePort'), 'utf8')).trim().split('\n')
-  if (!/^\d+$/.test(port) || !path?.startsWith('/devtools/browser/')) throw new Error('The live UI connection is not ready. Restart Rocket and try again.')
+  const endpoint = await resolveDevToolsBrowserEndpoint(app.getPath('userData'))
   const surfaces: LiveUiConnection['surfaces'] = { shell: await targetId(window.webContents) }
   for (const view of window.contentView.children) {
     if (!(view instanceof WebContentsView) || !view.getVisible()) continue
     const kind = nativeSurfaceKind(view)
     surfaces[kind] = await targetId(view.webContents)
   }
-  return { endpoint: `ws://127.0.0.1:${port}${path}`, pid: process.pid, surfaces }
+  return { endpoint, pid: process.pid, surfaces }
 }

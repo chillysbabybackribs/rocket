@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronDown, File, FileCode, FileImage, FileText, FileWarning, Folder, LayoutGrid, List, Presentation, Search, X } from 'lucide-react'
+import { Check, ChevronDown, File, FileCode, FileImage, FileText, FileWarning, Folder, LayoutGrid, List, Presentation, Search, Trash2, X } from 'lucide-react'
 import {
   addedBucket, filterEntries, formatSize, LIBRARY_ADDED, LIBRARY_KINDS, LIBRARY_SOURCES,
   type LibraryEntry, type LibraryFilters, type LibraryKind, type LibraryPreview
 } from '../../../shared/library.ts'
 import { act, go } from '../app-map.ts'
-import { loadLibrary, loadLibraryPreview, setLibraryOpen, useApp } from '../store.ts'
+import { PlaceTab } from './SidePanel.tsx'
+import { loadLibrary, loadLibraryPreview, useApp } from '../store.ts'
 
-// The library beside the chat (docs/mockups/document-library.html, docs/library-plan.md): a
+// The library beside the chat (docs/mockups/document-library.html, README **Library**): a
 // filter rail, then every file the chats touched as a grid of real previews or a list. Filters and
 // opening a file go through the app map, so a model and a click change the panel the same way.
 
@@ -33,38 +34,40 @@ export function LibraryPanel() {
   const filtered = Object.values(library.filters).some(Boolean)
 
   return (
-    <aside className="library-panel" aria-label="Library">
-      <FilterRail entries={library.entries} filters={library.filters} chatTitle={title} />
-      <section className="lib-browse">
-        <header className="lib-head">
-          <h2>{filtered ? 'Filtered' : 'All files'}</h2>
-          <span className="lib-count">{library.loaded ? `${shown.length} of ${library.entries.length}` : ''}</span>
-          <span className="lib-spacer" />
-          <SearchBox filters={library.filters} />
-          <div className="lib-seg" role="group" aria-label="View">
-            <button type="button" aria-label="Grid" title="Grid" aria-pressed={library.view === 'grid'} onClick={() => void go('library', { view: 'grid' })}><LayoutGrid size={14} /></button>
-            <button type="button" aria-label="List" title="List" aria-pressed={library.view === 'list'} onClick={() => void go('library', { view: 'list' })}><List size={14} /></button>
-          </div>
-          <button type="button" className="icon-button" aria-label="Close library" title="Close library" onClick={() => setLibraryOpen(false)}><X size={15} /></button>
-        </header>
-        {filtered && <Chips filters={library.filters} chatTitle={title} />}
-        <div className="lib-scroll">
-          {library.error ? <p className="lib-empty" role="alert">{library.error}</p>
-            : !library.loaded ? <p className="lib-empty">Reading the library…</p>
-            : !library.entries.length ? (
-              <div className="lib-empty">
-                <b>Nothing on the shelf yet</b>
-                <span>Files you attach, files a model downloads, plans a turn writes and files opened from a chat all appear here.</span>
-              </div>
-            ) : !shown.length ? (
-              <div className="lib-empty">
-                <b>No files match these filters</b>
-                <button type="button" className="text-button" onClick={() => void act('library.clear')}>Clear filters</button>
-              </div>
-            ) : library.view === 'list' ? <ListView entries={shown} selected={library.selected} chatTitle={title} />
-              : <div className="lib-grid">{shown.map((entry) => <Card key={entry.id} entry={entry} selected={entry.id === library.selected} chatTitle={title} />)}</div>}
+    <aside className="library-panel" aria-label="Files">
+      <PlaceTab id="library" />
+      <header className="lib-head">
+        <h2>{filtered ? 'Filtered' : 'All files'}</h2>
+        <span className="lib-count">{library.loaded ? `${shown.length} of ${library.entries.length}` : ''}</span>
+        <span className="lib-spacer" />
+        <SearchBox filters={library.filters} />
+        <div className="lib-seg" role="group" aria-label="View">
+          <button type="button" aria-label="Grid" title="Grid" aria-pressed={library.view === 'grid'} onClick={() => void go('library', { view: 'grid' })}><LayoutGrid size={14} /></button>
+          <button type="button" aria-label="List" title="List" aria-pressed={library.view === 'list'} onClick={() => void go('library', { view: 'list' })}><List size={14} /></button>
         </div>
-      </section>
+      </header>
+      <div className="lib-body side-stage">
+        <FilterRail entries={library.entries} filters={library.filters} chatTitle={title} />
+        <section className="lib-browse">
+          {filtered && <Chips filters={library.filters} chatTitle={title} />}
+          <div className="lib-scroll">
+            {library.error ? <p className="lib-empty" role="alert">{library.error}</p>
+              : !library.loaded ? <p className="lib-empty">Reading the library…</p>
+              : !library.entries.length ? (
+                <div className="lib-empty">
+                  <b>Nothing on the shelf yet</b>
+                  <span>Files you attach, files a model downloads, plans a turn writes and files opened from a chat all appear here.</span>
+                </div>
+              ) : !shown.length ? (
+                <div className="lib-empty">
+                  <b>No files match these filters</b>
+                  <button type="button" className="text-button" onClick={() => void act('library.clear')}>Clear filters</button>
+                </div>
+              ) : library.view === 'list' ? <ListView entries={shown} selected={library.selected} chatTitle={title} />
+                : <div className="lib-grid">{shown.map((entry) => <Card key={entry.id} entry={entry} selected={entry.id === library.selected} chatTitle={title} />)}</div>}
+          </div>
+        </section>
+      </div>
     </aside>
   )
 }
@@ -214,20 +217,30 @@ function subtitle(entry: LibraryEntry, chatTitle: (chatId: string) => string): s
   return where ? `${SOURCE_LABEL[entry.source]} · ${where}` : SOURCE_LABEL[entry.source]
 }
 
+function confirmRemove(entry: LibraryEntry): void {
+  if (!window.confirm(`Remove "${entry.name}" from the library? The file on disk and any chat attachment stay.`)) return
+  void act('library.delete', { id: entry.id })
+}
+
 function Card({ entry, selected, chatTitle }: { entry: LibraryEntry; selected: boolean; chatTitle: (chatId: string) => string }) {
   const [ref, preview] = usePreview(entry)
   return (
-    <button ref={ref as React.RefObject<HTMLButtonElement>} type="button" className={`lib-card${selected ? ' is-selected' : ''}${entry.missing ? ' is-missing' : ''}`}
-      title={entry.path} aria-label={`Open ${entry.name}`} onClick={() => void act('library.open', { id: entry.id })}>
-      <span className="lib-frame">
-        <Thumb entry={entry} preview={preview} />
-        {entry.kind !== 'image' && <span className="lib-kind">{KIND_LABEL[entry.kind]}</span>}
-        {entry.pages ? <span className="lib-pages">{entry.pages} pp</span> : null}
-        {entry.missing && <span className="lib-missing">Missing</span>}
-      </span>
-      <span className="lib-name">{entry.name}</span>
-      <span className="lib-sub">{subtitle(entry, chatTitle)}</span>
-    </button>
+    <div ref={ref as React.RefObject<HTMLDivElement>} className={`lib-card${selected ? ' is-selected' : ''}${entry.missing ? ' is-missing' : ''}`} title={entry.path}>
+      <button type="button" className="lib-card-open" aria-label={`Open ${entry.name}`} onClick={() => void act('library.open', { id: entry.id })}>
+        <span className="lib-frame">
+          <Thumb entry={entry} preview={preview} />
+          {entry.kind !== 'image' && <span className="lib-kind">{KIND_LABEL[entry.kind]}</span>}
+          {entry.pages ? <span className="lib-pages">{entry.pages} pp</span> : null}
+          {entry.missing && <span className="lib-missing">Missing</span>}
+        </span>
+        <span className="lib-name">{entry.name}</span>
+        <span className="lib-sub">{subtitle(entry, chatTitle)}</span>
+      </button>
+      <button type="button" className="lib-card-delete" aria-label={`Remove ${entry.name} from the library`} title="Remove from library"
+        onClick={(event) => { event.stopPropagation(); confirmRemove(entry) }}>
+        <Trash2 size={13} />
+      </button>
+    </div>
   )
 }
 
@@ -250,6 +263,12 @@ function ListRow({ entry, selected, chatTitle }: { entry: LibraryEntry; selected
       <td className="lib-cell-chat">{entry.chatId ? chatTitle(entry.chatId) || 'Deleted chat' : '—'}</td>
       <td className="lib-num">{formatSize(entry.size)}</td>
       <td>{entry.missing ? 'Missing' : when}</td>
+      <td className="lib-cell-actions">
+        <button type="button" className="lib-row-delete" aria-label={`Remove ${entry.name} from the library`} title="Remove from library"
+          onClick={() => confirmRemove(entry)}>
+          <Trash2 size={13} />
+        </button>
+      </td>
     </tr>
   )
 }
@@ -257,7 +276,7 @@ function ListRow({ entry, selected, chatTitle }: { entry: LibraryEntry; selected
 function ListView({ entries, selected, chatTitle }: { entries: LibraryEntry[]; selected: string | null; chatTitle: (chatId: string) => string }) {
   return (
     <table className="lib-list">
-      <thead><tr><th>Name</th><th>Kind</th><th>Source</th><th>Chat</th><th className="lib-num">Size</th><th>Added</th></tr></thead>
+      <thead><tr><th>Name</th><th>Kind</th><th>Source</th><th>Chat</th><th className="lib-num">Size</th><th>Added</th><th className="lib-actions-head" aria-label="Actions" /></tr></thead>
       <tbody>{entries.map((entry) => <ListRow key={entry.id} entry={entry} selected={entry.id === selected} chatTitle={chatTitle} />)}</tbody>
     </table>
   )

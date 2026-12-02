@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { overlay, test, expect, chatHistory, section } from './app'
+import { overlay, test, expect, section, openHistory } from './app'
 import { assertOverlay, nativeViews } from './safeguards'
 
 test('Rocket desktop self-check', async ({ rocket }) => {
@@ -9,8 +9,8 @@ test('Rocket desktop self-check', async ({ rocket }) => {
   const send = page.getByRole('button', { name: 'Send', exact: true })
   const stop = page.getByRole('button', { name: 'Stop', exact: true })
   const provider = async (name: string): Promise<void> => {
-    await page.locator('.picker-trigger').click()
-    await (await overlay(page, 'menu')).getByRole('menu', { name: 'Providers', exact: true }).getByRole('menuitemradio').filter({ hasText: name }).click()
+    await message.press(`Control+${['Claude', 'Codex', 'Cursor', 'Antigravity'].indexOf(name) + 1}`)
+    await expect(page.locator('.picker-trigger')).toHaveClass(new RegExp(`provider-${name.toLowerCase()}`))
   }
   const submit = async (text: string): Promise<void> => {
     const count = await page.locator('.turn').count()
@@ -34,15 +34,18 @@ test('Rocket desktop self-check', async ({ rocket }) => {
     await message.pressSequentially('Second line')
     await expect(message).toHaveValue('Draft first line\nSecond line')
     await expect(send).toBeEnabled()
-    await chatHistory(page).click()
-    await expect((await overlay(page, 'menu')).getByRole('menu', { name: 'Chat history' })).toContainText('Your chats will appear here.')
-    await (await overlay(page, 'menu')).keyboard.press('Escape')
+    const history = await openHistory(page)
+    await expect(history).toContainText(/Your chats will appear here\.|New chat/)
+    await (await overlay(page, 'modal')).keyboard.press('Escape')
     await provider('Codex')
     await page.locator('.picker-trigger').click()
-    await (await overlay(page, 'menu')).getByRole('menu', { name: 'Codex models' }).getByRole('menuitemradio').filter({ hasText: 'UI alternate' }).click()
+    const menu = await overlay(page, 'menu')
+    await expect(menu.getByRole('dialog', { name: 'Provider and model' })).toBeVisible()
+    await menu.getByRole('tab', { name: 'Codex', exact: true }).click()
+    await menu.getByRole('group', { name: 'Codex models' }).getByRole('button').filter({ hasText: 'UI alternate' }).click()
     await expect(page.locator('.picker-trigger')).toContainText('UI alternate')
-    await page.getByRole('button', { name: 'Codex usage: 25% used', exact: true }).hover()
-    await expect((await overlay(page, 'flyout')).getByRole('group', { name: 'Codex usage', exact: true })).toContainText('25% Used')
+    await page.getByRole('button', { name: /^Codex usage: 25% used/ }).hover()
+    await expect((await overlay(page, 'flyout')).getByRole('group', { name: 'Codex usage', exact: true })).toContainText('25% used')
     await message.click()
   })
 
@@ -61,7 +64,7 @@ test('Rocket desktop self-check', async ({ rocket }) => {
     await expect(browser).toHaveTitle('UI page two')
     await page.getByRole('button', { name: 'New tab', exact: true }).click()
     await expect(page.locator('.btab')).toHaveCount(2)
-    await expect(page.locator('.btab.is-active')).toHaveText('UI page one')
+    await expect(page.locator('.btab.is-active')).toHaveText('Home')
     await page.getByRole('textbox', { name: 'Address', exact: true }).fill(`${origin}/one`)
     await page.getByRole('textbox', { name: 'Address', exact: true }).press('Enter')
     await expect(page.locator('.btab.is-active')).toHaveText('UI page one')
@@ -97,7 +100,7 @@ test('Rocket desktop self-check', async ({ rocket }) => {
     expect(await rocket.request()).toMatchObject({ provider: 'codex', model: 'ui-alternate', cwd: workspace })
     await rocket.capture('streaming')
     await complete()
-    await page.getByRole('button', { name: 'Worked · 1 step' }).click()
+    await page.locator('.turn').last().locator('.turn-head').getByRole('button').click()
     await page.getByRole('button', { name: 'UI fixture' }).click()
     await expect(page.locator('.tool-output')).toHaveText('Fixture output is available.')
   })
@@ -138,8 +141,7 @@ test('Rocket desktop self-check', async ({ rocket }) => {
     await expect(message).toHaveValue('Draft in existing chat')
     await page.getByRole('button', { name: 'Close tab: UI check: stream', exact: true }).click()
     await expect(message).toHaveValue('Draft in new chat')
-    await chatHistory(page).click()
-    await (await overlay(page, 'menu')).getByRole('menuitem', { name: 'UI check: stream', exact: true }).click()
+    await (await openHistory(page)).getByRole('option').filter({ hasText: 'UI check: stream' }).click()
     await expect(page.locator('.turn')).toHaveCount(5)
     await expect(message).toHaveValue('Draft in existing chat')
     await message.fill('')

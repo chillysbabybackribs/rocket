@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
-import { Globe, Plus, Volume2, VolumeX, X } from 'lucide-react'
+import { Globe, Plus, X } from 'lucide-react'
 import type { BrowserTab } from '../../../shared/types.ts'
 
 // The browser's tab strip, after Chromium's: tabs share the width and shrink as they multiply,
@@ -24,9 +24,13 @@ export function BrowserTabs({ tabs: current, activeId }: { tabs: BrowserTab[]; a
   const [dropped, setDropped] = useState<BrowserTab[] | null>(null)
   useEffect(() => setDropped(null), [current])
   const tabs = dropped ?? current
+  const active = tabs.find((tab) => tab.id === activeId)
+  const splitMate = active?.splitId ? tabs.find((tab) => tab.id === active.splitId) : null
+  const splitActive = new Set([activeId, splitMate?.id].filter(Boolean))
 
   const down = (event: PointerEvent<HTMLDivElement>, tab: BrowserTab, index: number): void => {
     if (event.button !== 0) return
+    send({ type: 'userControl' })
     if (tab.id !== activeId) send({ type: 'activateTab', id: tab.id })
     // A tab moves only among its own kind: pinned tabs stay in front of the others.
     const pinned = tabs.filter((entry) => entry.pinned).length
@@ -77,14 +81,14 @@ export function BrowserTabs({ tabs: current, activeId }: { tabs: BrowserTab[]; a
         style={{ '--tabs': tabs.filter((tab) => !tab.pinned).length, '--pinned': tabs.filter((tab) => tab.pinned).length } as CSSProperties}
       >
         {tabs.map((tab, index) => {
-          const active = tab.id === activeId
+          const selected = splitActive.has(tab.id)
           return (
             <div
               key={tab.id}
               role="tab"
-              aria-selected={active}
-              tabIndex={active ? 0 : -1}
-              className={`btab${active ? ' is-active' : ''}${tab.pinned ? ' is-pinned' : ''}${tab.agent ? ' is-agent' : ''}${tab.filling ? ' is-filling' : ''}`}
+              aria-selected={selected}
+              tabIndex={selected ? 0 : -1}
+              className={`btab${selected ? ' is-active' : ''}${tab.splitId ? ' is-split' : ''}${tab.pinned ? ' is-pinned' : ''}${tab.agent ? ' is-agent' : ''}${tab.filling ? ' is-filling' : ''}`}
               title={tab.agent ? `${tab.title} (opened by the agent)` : tab.filling ? `${tab.title} (Rocket is filling a field)` : tab.title}
               style={shift(index)}
               onPointerDown={(event) => down(event, tab, index)}
@@ -115,17 +119,6 @@ export function BrowserTabs({ tabs: current, activeId }: { tabs: BrowserTab[]; a
                     : <Globe size={14} />}
               </span>
               {!tab.pinned && <span className="btab-title">{tab.title}</span>}
-              {!tab.pinned && (tab.audible || tab.muted) && (
-                <button
-                  type="button"
-                  className="btab-audio"
-                  aria-label={tab.muted ? 'Unmute tab' : 'Mute tab'}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={() => send({ type: 'muteTab', id: tab.id, muted: !tab.muted })}
-                >
-                  {tab.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
-                </button>
-              )}
               {!tab.pinned && (
                 <button
                   type="button"

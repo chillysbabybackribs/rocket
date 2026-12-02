@@ -13,7 +13,8 @@ test('all provider MCP endpoints expose research tools and return readable sourc
       return await response.json()
     }
     const listed = await rpc('tools/list', {})
-    expect(listed.result.tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining(['web_read', 'web_search']))
+    expect(listed.result.tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining(['web_read']))
+    expect(listed.result.tools.map((t: { name: string }) => t.name)).not.toContain('web_search')
     const read = await rpc('tools/call', { name: 'web_read', arguments: { url: `${rocket.origin}/one` } })
     expect(read.result.isError).toBeFalsy()
     expect(read.result.content[0].text).toContain('Rocket browser check')

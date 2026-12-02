@@ -1,7 +1,8 @@
+import { presentationText } from '../shared/presentation.ts'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { TURN_PAGE, type Chat, type ChatSnapshot, type GoalRole, type Attachment, type Item, type OlderTurns, type ProviderId, type QueuedMessage, type Turn, type TurnChanges, type TurnStatus, type TurnSources, type TurnTokens } from '../shared/types.ts'
+import { TURN_PAGE, type Chat, type ChatSnapshot, type GoalRole, type Attachment, type Item, type OlderTurns, type ProviderId, type QueuedMessage, type Turn, type TurnChanges, type TurnStatus, type TurnSources, type TurnTokens, type TranscriptSearchMatch } from '../shared/types.ts'
 
 // The canonical transcript. The app owns the conversation; a provider's own session is a cache
 // of the part of it that provider has already seen. Each (chat, provider) pair records the
@@ -21,6 +22,29 @@ export function publicTurn(turn: StoredTurn): Turn {
 }
 /** One thing a model wrote down about a folder, for every later session there. Models cite it as m<seq>. */
 export type Note = { seq: number; cwd: string; text: string; provider: ProviderId; chatId: string | null; createdAt: number }
+
+/** One match returned by searchTranscript. */
+export type SearchTranscriptMatch = TranscriptSearchMatch
+
+export type SearchTranscriptOptions = {
+  query: string
+  chatId?: string
+  cwd?: string
+  limit?: number
+  /** Return only the newest match for each chat, for the history palette. */
+  uniqueChats?: boolean
+}
+
+/** One turn with its items for reading chat transcripts. */
+export type ChatTurnRecord = {
+  turn: StoredTurn
+  items: Item[]
+}
+
+/** Escape SQL LIKE wildcards (% and _) and the escape character (\). */
+export function escapeLike(text: string): string {
+  return text.replace(/([\\%_])/g, '\\$1')
+}
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -90,6 +114,10 @@ const SCHEMA = `
     size INTEGER NOT NULL,
     added_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS library_hidden (
+    id TEXT PRIMARY KEY,
+    hidden_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS turn_patches (
     turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
     patch TEXT NOT NULL,
@@ -104,7 +132,8 @@ const ADDED_COLUMNS: Array<{ table: string; column: string; definition: string }
   { table: 'turn_patches', column: 'start_tree', definition: 'TEXT' },
   { table: 'turn_patches', column: 'end_tree', definition: 'TEXT' },
   { table: 'turns', column: 'tokens', definition: 'TEXT' },
-  { table: 'turns', column: 'sources', definition: 'TEXT' }
+  { table: 'turns', column: 'sources', definition: 'TEXT' },
+  { table: 'chats', column: 'parent_id', definition: 'TEXT' }
 ]
 
 /** What the store keeps of a turn's changes: the patch, and the two snapshots it was taken between, for undoing it. */
@@ -246,6 +275,20 @@ export class Store {
     return row ? libraryFileOf(row) : null
   }
 
+  /** Attachment and generated-picture ids the user removed from the shelf; chat history is unchanged. */
+  libraryHidden(): Set<string> {
+    return new Set(this.sql('SELECT id FROM library_hidden').all().map((row) => String(row.id)))
+  }
+
+  /** Drop a path-based library row, or hide an attachment or generated picture by id. */
+  removeLibraryEntry(id: string): void {
+    if (/^f\d+$/.test(id)) {
+      if (this.sql('DELETE FROM library_files WHERE seq = ?').run(Number(id.slice(1))).changes === 0) throw new Error(`There is no library file "${id}".`)
+      return
+    }
+    this.sql('INSERT OR IGNORE INTO library_hidden (id, hidden_at) VALUES (?, ?)').run(id, Date.now())
+  }
+
   deleteAttachment(id: string): void {
     this.sql('DELETE FROM attachments WHERE id = ?').run(id)
   }
@@ -269,8 +312,8 @@ export class Store {
   }
 
   createChat(chat: Chat): void {
-    this.sql('INSERT INTO chats (id, title, cwd, last_provider, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(chat.id, chat.title, chat.cwd, chat.lastProvider, chat.createdAt, chat.updatedAt)
+    this.sql('INSERT INTO chats (id, title, cwd, last_provider, created_at, updated_at, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(chat.id, chat.title, chat.cwd, chat.lastProvider, chat.createdAt, chat.updatedAt, chat.parentId ?? null)
   }
 
   updateChat(chat: Chat): void {
@@ -281,6 +324,22 @@ export class Store {
   deleteChat(chatId: string): void {
     this.saveQueue(chatId, [])
     this.sql('DELETE FROM chats WHERE id = ?').run(chatId)
+  }
+
+  /** How many turns a chat has, the newest one's model and the newest answer with any text. */
+  chatSummary(chatId: string): { turns: number; lastModel: string | null; lastReply: string | null } {
+    const count = this.sql('SELECT COUNT(*) AS n FROM turns WHERE chat_id = ?').get(chatId)
+    const newest = this.sql('SELECT model FROM turns WHERE chat_id = ? ORDER BY seq DESC LIMIT 1').get(chatId)
+    // Walks items_by_chat backwards and stops at the first answer, however long the chat.
+    const reply = this.sql(`SELECT data FROM items WHERE chat_id = ? AND ((json_extract(data, '$.type') = 'assistant'
+      AND json_extract(data, '$.text') != '') OR (json_extract(data, '$.type') = 'presentation'
+      AND json_extract(data, '$.view.kind') = 'answer')) ORDER BY seq DESC LIMIT 1`).get(chatId)
+    const item = reply ? itemOf(reply) : null
+    return {
+      turns: Number(count?.n ?? 0),
+      lastModel: typeof newest?.model === 'string' ? newest.model : null,
+      lastReply: item?.type === 'assistant' ? item.text : item?.type === 'presentation' ? presentationText(item.view) : null
+    }
   }
 
   /** A chat as it opens: its newest `limit` turns with their items. A long chat's history never crosses to the window whole. */
@@ -422,6 +481,10 @@ export class Store {
     ).run(chatId, provider, session.sessionId, session.seenTurnSeq)
   }
 
+  clearSessions(provider: ProviderId): void {
+    this.sql('DELETE FROM provider_sessions WHERE provider = ?').run(provider)
+  }
+
   /** When this provider last finished a turn in the chat, or null when it never has. */
   lastEnded(chatId: string, provider: ProviderId): number | null {
     const row = this.sql('SELECT MAX(ended_at) AS at FROM turns WHERE chat_id = ? AND provider = ?').get(chatId, provider)
@@ -480,6 +543,105 @@ export class Store {
     return Number(this.sql('DELETE FROM notes WHERE cwd = ? AND seq = ?').run(cwd, seq).changes) > 0
   }
 
+  /**
+   * Search transcript items across chats matching `query` using SQL LIKE.
+   * Scoped to `chatId` and/or `cwd` when specified; wildcards are escaped.
+   */
+  searchTranscript(options: SearchTranscriptOptions): SearchTranscriptMatch[] {
+    const { query, chatId, cwd, limit = 10, uniqueChats = false } = options
+    const trimmed = query.trim()
+    if (!trimmed) return []
+    const pattern = `%${escapeLike(trimmed)}%`
+    const conditions = [
+      `(json_extract(i.data, '$.text') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.label') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.output') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.view.headline') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.view.summary') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.answer') LIKE ? ESCAPE '\\'
+        OR json_extract(i.data, '$.caption') LIKE ? ESCAPE '\\')`
+    ]
+    const params: Array<string | number> = [pattern, pattern, pattern, pattern, pattern, pattern, pattern]
+    if (chatId) {
+      conditions.push('i.chat_id = ?')
+      params.push(chatId)
+    }
+    if (cwd) {
+      conditions.push('c.cwd = ?')
+      params.push(cwd)
+    }
+    params.push(limit)
+
+    const select = `SELECT i.chat_id, c.title AS chat_title, i.turn_id, i.data, t.started_at, i.seq`
+    const source = `FROM items i
+      JOIN chats c ON c.id = i.chat_id
+      JOIN turns t ON t.id = i.turn_id AND t.chat_id = i.chat_id
+      WHERE ${conditions.join(' AND ')}`
+    const querySql = uniqueChats
+      ? `WITH ranked AS (${select}, ROW_NUMBER() OVER (PARTITION BY i.chat_id ORDER BY i.seq DESC) AS chat_rank ${source})
+        SELECT chat_id, chat_title, turn_id, data, started_at, seq FROM ranked WHERE chat_rank = 1 ORDER BY seq DESC LIMIT ?`
+      : `${select} ${source} ORDER BY i.seq DESC LIMIT ?`
+
+    const rows = this.sql(querySql).all(...params)
+    return rows.map((row) => {
+      const item = JSON.parse(String(row.data)) as Item
+      const text = textOfItem(item)
+      return {
+        chatId: String(row.chat_id),
+        chatTitle: String(row.chat_title),
+        turnId: String(row.turn_id),
+        role: roleOfItem(item),
+        timestamp: Number(row.started_at),
+        snippet: makeSnippet(text, trimmed)
+      }
+    })
+  }
+
+  /**
+   * Turns and their items for a chat, oldest first, optionally filtered by a single turn id or range.
+   * Returns null when the chat does not exist.
+   */
+  readChatTurns(chatId: string, turnFilter?: string): ChatTurnRecord[] | null {
+    const chat = this.chat(chatId)
+    if (!chat) return null
+    const allTurns = this.turns(chatId)
+    if (!allTurns.length) return []
+    let selectedTurns = allTurns
+
+    const filter = turnFilter?.trim()
+    if (filter) {
+      if (filter.includes('..')) {
+        const startStr = filter.slice(0, filter.indexOf('..')).trim()
+        const endStr = filter.slice(filter.indexOf('..') + 2).trim()
+        const startIdx = findTurnIndex(allTurns, startStr, chatId)
+        if (startIdx === -1) throw new Error(`There is no turn "${startStr}" in chat "${chatId}".`)
+        const endIdx = endStr ? findTurnIndex(allTurns, endStr, chatId) : allTurns.length - 1
+        if (endStr && endIdx === -1) throw new Error(`There is no turn "${endStr}" in chat "${chatId}".`)
+        const from = Math.min(startIdx, endIdx)
+        const to = Math.max(startIdx, endIdx)
+        selectedTurns = allTurns.slice(from, to + 1)
+      } else if (/^[^-]+-[^-]+$/.test(filter) && !allTurns.some((t) => t.id === filter)) {
+        const [startStr, endStr] = filter.split('-').map((s) => s.trim())
+        const startIdx = findTurnIndex(allTurns, startStr, chatId)
+        const endIdx = findTurnIndex(allTurns, endStr, chatId)
+        if (startIdx === -1) throw new Error(`There is no turn "${startStr}" in chat "${chatId}".`)
+        if (endIdx === -1) throw new Error(`There is no turn "${endStr}" in chat "${chatId}".`)
+        const from = Math.min(startIdx, endIdx)
+        const to = Math.max(startIdx, endIdx)
+        selectedTurns = allTurns.slice(from, to + 1)
+      } else {
+        const idx = findTurnIndex(allTurns, filter, chatId)
+        if (idx === -1) throw new Error(`There is no turn "${filter}" in chat "${chatId}".`)
+        selectedTurns = [allTurns[idx]!]
+      }
+    }
+
+    return selectedTurns.map((turn) => ({
+      turn,
+      items: this.turnItems(chatId, turn.id)
+    }))
+  }
+
   private sql(text: string): StatementSync {
     let statement = this.statements.get(text)
     if (!statement) {
@@ -497,7 +659,8 @@ function chatOf(row: Row): Chat {
     cwd: String(row.cwd),
     lastProvider: typeof row.last_provider === 'string' ? row.last_provider as ProviderId : null,
     createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at)
+    updatedAt: Number(row.updated_at),
+    ...(typeof row.parent_id === 'string' ? { parentId: row.parent_id } : {})
   }
 }
 
@@ -538,4 +701,75 @@ function generatedRow(row: Row): { attachment: Attachment; chatId: string; provi
     provider: row.provider ? String(row.provider) as ProviderId : null,
     addedAt: Number(row.created_at)
   }
+}
+
+function roleOfItem(item: Item): 'user' | 'assistant' | 'tool' {
+  if (item.type === 'user') return 'user'
+  if (item.type === 'tool') return 'tool'
+  return 'assistant'
+}
+
+function textOfItem(item: Item): string {
+  if (item.type === 'user' || item.type === 'assistant' || item.type === 'notice' || item.type === 'reasoning') {
+    return item.text || ''
+  }
+  if (item.type === 'tool') {
+    return [item.label, item.output].filter(Boolean).join(': ')
+  }
+  if (item.type === 'question') {
+    return [item.text, item.answer ? `Answer: ${item.answer}` : ''].filter(Boolean).join(' ')
+  }
+  if (item.type === 'presentation') {
+    return presentationText(item.view)
+  }
+  if (item.type === 'image') {
+    return item.caption || item.error || ''
+  }
+  return ''
+}
+
+/** Index in oldest-first turn list, or -1. Supports full id, seq, t{seq}, and unique UUID prefix. */
+export function findTurnIndex(allTurns: StoredTurn[], ref: string, chatId: string): number {
+  const trimmed = ref.trim()
+  if (!trimmed) return -1
+
+  const exact = allTurns.findIndex((t) => t.id === trimmed || String(t.seq) === trimmed)
+  if (exact !== -1) return exact
+
+  const seqAlias = /^t(\d+)$/i.exec(trimmed)
+  if (seqAlias) {
+    const bySeq = allTurns.findIndex((t) => String(t.seq) === seqAlias[1])
+    if (bySeq !== -1) return bySeq
+  }
+
+  if (/^[0-9a-f-]{4,}$/i.test(trimmed)) {
+    const prefixMatches = allTurns.filter((t) => t.id.startsWith(trimmed))
+    if (prefixMatches.length === 1) {
+      return allTurns.findIndex((t) => t.id === prefixMatches[0]!.id)
+    }
+    if (prefixMatches.length > 1) {
+      throw new Error(
+        `Turn prefix "${trimmed}" matches more than one turn in chat "${chatId}". Use the full turn id from search or read the chat without a turn filter.`
+      )
+    }
+  }
+
+  return -1
+}
+
+export function makeSnippet(text: string, query: string, maxLen = 200): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  const lower = clean.toLowerCase()
+  const qLower = query.toLowerCase()
+  const idx = lower.indexOf(qLower)
+  if (idx === -1) {
+    return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean
+  }
+  const start = Math.max(0, idx - 60)
+  const end = Math.min(clean.length, idx + query.length + 100)
+  let part = clean.slice(start, end)
+  if (start > 0) part = `…${part}`
+  if (end < clean.length) part = `${part}…`
+  if (part.length > maxLen) part = `${part.slice(0, maxLen - 1)}…`
+  return part
 }

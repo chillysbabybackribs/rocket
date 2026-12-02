@@ -12,7 +12,7 @@ test('a message sent mid-turn joins the turn, or waits for it when another provi
 
   await expect(message).toHaveAttribute('placeholder', 'Add to this turn…')
   await message.fill('Keep the footer as it is')
-  await expect(page.locator('.composer-hint')).toContainText('adds to this turn')
+  await expect(page.locator('.composer-status')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeVisible()
   await message.press('Enter')
   // On its way until the model reads it; then it joins the turn where it was read.

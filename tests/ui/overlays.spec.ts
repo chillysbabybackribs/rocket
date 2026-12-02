@@ -113,16 +113,18 @@ test('repeated native overlays keep page pixels, input, scrolling and focus inta
       await expect.poll(state).toBe(false)
       await expect(page.getByRole('button', { name: 'Preview overlay.jpg' })).toBeFocused()
     }
-    await page.getByRole('button', { name: 'Capture', exact: true }).click()
-    await expect(menu.getByRole('menu', { name: 'Capture', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Add', exact: true }).click()
+    await expect(menu.getByRole('menu', { name: 'Add', exact: true })).toBeVisible()
     // This is a real page click, not a synthetic replay through the overlay.
     await browser.getByRole('button', { name: 'Test button' }).click()
     await expect(browser.locator('#result')).toHaveText('Clicked successfully')
     await expect(menu.getByRole('menu')).toHaveCount(0)
     await page.locator('.picker-trigger').click()
-    await expect(menu.getByRole('menu', { name: 'Providers', exact: true })).toBeVisible()
+    await expect(menu.getByRole('dialog', { name: 'Provider and model' })).toBeVisible()
+    await menu.getByRole('tab', { name: 'Codex', exact: true }).click()
+    await expect(menu.getByRole('group', { name: 'Codex models' })).toBeVisible()
     await menu.keyboard.press('Escape')
-    await expect(menu.getByRole('menu')).toHaveCount(0)
+    await expect(menu.getByRole('dialog')).toHaveCount(0)
   } finally {
     recorder?.stdin?.write('q')
     await stopped
