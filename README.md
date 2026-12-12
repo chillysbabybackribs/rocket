@@ -4,7 +4,7 @@
 
 Rocket is a desktop app with its own chats, embedded browser and tools. Switch models or providers as you work; the conversation stays in Rocket.
 
-![Rocket chat and embedded browser](site/assets/shots/chat.webp)
+![Rocket chat and embedded browser](screenshots/chat.webp)
 
 *Rocket’s chat workspace and browser. Product view with staged example content.*
 
@@ -12,7 +12,7 @@ Rocket is a desktop app with its own chats, embedded browser and tools. Switch m
 
 Choose a single provider and stay with it, or switch between Claude, Codex, Cursor and Antigravity in the same chat. Rocket keeps the transcript, so the next provider can continue with the conversation context it needs.
 
-![Rocket composer and provider selector](site/assets/shots/composer.webp)
+![Rocket composer and provider selector](screenshots/composer.webp)
 
 *Choose a provider and model from the chat composer.*
 
@@ -25,7 +25,7 @@ Sign in through a provider CLI with your own account, or use an API key for prov
 - **Tools and files:** give providers access to Rocket tools, project files and saved notes.
 - **Optional orchestration:** ask one provider to delegate work to other providers and review their results.
 
-![Rocket’s provider tools](site/assets/shots/tools.webp)
+![Rocket’s provider tools](screenshots/tools.webp)
 
 *The Tools panel controls which tools providers can use.*
 
